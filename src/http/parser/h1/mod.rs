@@ -405,7 +405,6 @@ mod tests {
         for bad in [
             &b"GET /bad#frag HTTP/1.1\r\nHost: a\r\n\r\n"[..],
             &b"GET /bad%ZZ HTTP/1.1\r\nHost: a\r\n\r\n"[..],
-            &b"GET * HTTP/1.1\r\nHost: a\r\n\r\n"[..],
             &b"GET foo HTTP/1.1\r\nHost: a\r\n\r\n"[..],
             &b"GET http://user@example.com/p HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
             &b"GET http://example.com:0/p HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
@@ -417,6 +416,19 @@ mod tests {
             &b"GET / GARBAGE\r\nHost: a\r\n\r\n"[..],
         ] {
             assert_eq!(status(bad), Some(400), "{}", String::from_utf8_lossy(bad));
+        }
+
+        // Only OPTIONS may use asterisk-form (`*`); any other method returns 405
+        for method in [
+            "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "TRACE", "CONNECT",
+        ] {
+            let req = format!("{method} * HTTP/1.1\r\nHost: a\r\n\r\n");
+            assert_eq!(status(req.as_bytes()), Some(405), "{req}");
+            assert_eq!(
+                parse_slice(req.as_bytes()).err(),
+                Some(HttpStatus::MethodNotAllowed),
+                "{req}"
+            );
         }
 
         // Expect: 100-continue and 417 Expectation Failed

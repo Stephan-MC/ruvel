@@ -63,6 +63,11 @@ async fn write_error_and_close<S: AsyncWrite + Unpin>(
         frame[pos..pos + part.len()].copy_from_slice(part);
         pos += part.len();
     }
+    if status == Status::MethodNotAllowed {
+        let allow = b"Allow: OPTIONS\r\n";
+        frame[pos..pos + allow.len()].copy_from_slice(allow);
+        pos += allow.len();
+    }
     crate::http::date::with_current_date_header(|line| {
         frame[pos..pos + line.len()].copy_from_slice(line);
         pos += line.len();
@@ -265,7 +270,7 @@ impl Application {
     ///   `100 Continue` response if requested, then [`h1::Conn::prepare_read`] and
     ///   [`h1::Conn::fill_async`] compact/grow the connection buffer and read from the socket.
     /// - Any parser or limit error flushes already-queued pipelined responses plus the appropriate
-    ///   error status (`400`, `413`, `417`, `431`, `501`, or `505` with `Connection: close`) and
+    ///   error status (`400`, `405`, `413`, `417`, `431`, `501`, or `505` with `Connection: close`) and
     ///   closes the connection.
     pub async fn serve(mut self, listener: TcpListener) -> Result<(), Box<dyn Error>> {
         // 1. Ensure all providers are booted before accepting traffic

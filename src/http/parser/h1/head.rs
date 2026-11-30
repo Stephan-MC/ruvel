@@ -1026,7 +1026,7 @@ fn validate_non_origin_target(
         return if method == Method::Options {
             Ok((span(t0, t1), Span::default()))
         } else {
-            Err(HttpStatus::BadRequest)
+            Err(HttpStatus::MethodNotAllowed)
         };
     }
 
