@@ -1220,6 +1220,18 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
     )
     .await;
 
+    // HTTP/2 prior-knowledge connection preface (`PRI * HTTP/2.0`) -> 400 Bad Request + close.
+    let h2_preface_resp = send_expect_status(
+        addr,
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        "HTTP/1.1 400 Bad Request\r\n",
+    )
+    .await;
+    assert!(
+        h2_preface_resp.contains("Connection: close\r\n"),
+        "{h2_preface_resp:?}"
+    );
+
     // 3. Large upload followed immediately by a pipelined small request (exercises buffer growth + shrink)
     {
         let mut stream = TcpStream::connect(addr)
