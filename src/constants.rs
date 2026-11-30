@@ -30,10 +30,34 @@ pub const MAX_REQUEST_HEADERS: usize = match option_env!("RV_MAX_REQUEST_HEADERS
     None => RV_MAX_REQUEST_HEADERS,
 };
 
-const RV_REQUEST_HEADER_SIZE: usize = 8 * 1024;
-/// Hard cap in bytes for the request line + headers; exceeding returns `431 Request Header Fields Too Large`.
+// Upper clamp for each independent head component (`REQUEST_LINE_SIZE` and `REQUEST_HEADER_SIZE`)
+// so their combined maximum (`REQUEST_LINE_SIZE + REQUEST_HEADER_SIZE`) statically fits in `u32`
+// `Span` offsets without overflow.
+const MAX_HEAD_COMPONENT_SIZE: usize = (u32::MAX / 2) as usize;
+
+// Default compile-time fallback for `REQUEST_LINE_SIZE` (8 KiB, matching RFC 9112 §3's 8000-octet recommendation).
+const RV_REQUEST_LINE_SIZE: usize = 8 * 1024;
+/// Hard cap in bytes for the HTTP request line (`METHOD SP request-target SP HTTP/1.x\r\n`),
+/// excluding headers; exceeding returns `501 Not Implemented` (oversized method),
+/// `414 URI Too Long` (oversized target), or `400 Bad Request` (malformed syntax).
 ///
-/// Configured at compile time via `RV_REQUEST_HEADER_SIZE` (fallback: `8192` / 8 KiB, clamped to `<= u32::MAX`).
+/// Configured at compile time via `RV_REQUEST_LINE_SIZE` (fallback: `8192` / 8 KiB, clamped to `<= u32::MAX / 2`).
+pub const REQUEST_LINE_SIZE: usize = const_min(
+    match option_env!("RV_REQUEST_LINE_SIZE") {
+        Some(val) => match usize::from_str_radix(val, 10) {
+            Ok(v) if v > 0 => v,
+            _ => RV_REQUEST_LINE_SIZE,
+        },
+        None => RV_REQUEST_LINE_SIZE,
+    },
+    MAX_HEAD_COMPONENT_SIZE,
+);
+
+const RV_REQUEST_HEADER_SIZE: usize = 8 * 1024;
+/// Hard cap in bytes for the HTTP header section (`*(field-line\r\n)\r\n`), excluding the
+/// request line; exceeding returns `431 Request Header Fields Too Large`.
+///
+/// Configured at compile time via `RV_REQUEST_HEADER_SIZE` (fallback: `8192` / 8 KiB, clamped to `<= u32::MAX / 2`).
 pub const REQUEST_HEADER_SIZE: usize = const_min(
     match option_env!("RV_REQUEST_HEADER_SIZE") {
         Some(val) => match usize::from_str_radix(val, 10) {
@@ -42,7 +66,7 @@ pub const REQUEST_HEADER_SIZE: usize = const_min(
         },
         None => RV_REQUEST_HEADER_SIZE,
     },
-    u32::MAX as usize,
+    MAX_HEAD_COMPONENT_SIZE,
 );
 
 const RV_REQUEST_BODY_SIZE: usize = 4 * 1024;
@@ -75,9 +99,9 @@ pub const MAX_REQUEST_BODY_SIZE: usize = match option_env!("RV_MAX_REQUEST_BODY_
 
 const RV_REQUEST_BUFFER_SIZE: usize = 4 * 1024;
 /// Initial per-connection receive buffer size in bytes; grows as needed up to
-/// [`REQUEST_HEADER_SIZE`] / [`MAX_REQUEST_BODY_SIZE`] and shrinks back when idle.
+/// [`REQUEST_LINE_SIZE`] + [`REQUEST_HEADER_SIZE`] / [`MAX_REQUEST_BODY_SIZE`] and shrinks back when idle.
 ///
-/// Configured at compile time via `RV_REQUEST_BUFFER_SIZE` (fallback: `4096` / 4 KiB, clamped to `256..=max(REQUEST_HEADER_SIZE, 256)`).
+/// Configured at compile time via `RV_REQUEST_BUFFER_SIZE` (fallback: `4096` / 4 KiB, clamped to `256..=max(REQUEST_LINE_SIZE + REQUEST_HEADER_SIZE, 256)`).
 pub const REQUEST_BUFFER_SIZE: usize = const_min(
     const_max(
         match option_env!("RV_REQUEST_BUFFER_SIZE") {
@@ -89,7 +113,7 @@ pub const REQUEST_BUFFER_SIZE: usize = const_min(
         },
         256,
     ),
-    const_max(REQUEST_HEADER_SIZE, 256),
+    const_max(REQUEST_LINE_SIZE + REQUEST_HEADER_SIZE, 256),
 );
 
 const RV_RESPONSE_BUFFER_SIZE: usize = 4 * 1024;

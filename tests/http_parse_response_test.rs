@@ -1078,7 +1078,17 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
         expected_status_line: &str,
     ) -> String {
         let mut s = TcpStream::connect(addr).await.expect("connect");
-        s.write_all(raw).await.expect("write request");
+        if let Err(err) = s.write_all(raw).await {
+            assert!(
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                ),
+                "unexpected write error: {err:?}"
+            );
+        }
         let mut resp = Vec::new();
         tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut resp))
             .await
@@ -1172,6 +1182,43 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
         assert!(text.contains("Connection: close\r\n"), "{text:?}");
         assert!(text.contains("Allow: OPTIONS\r\n"), "{text:?}");
     }
+
+    // Oversized request-line inputs return RFC-specific statuses (501 / 400 / 414), never 431.
+    let mut huge_method = vec![b'A'; 100 * 1024];
+    huge_method.extend_from_slice(b" /spec HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    send_expect_status(addr, &huge_method, "HTTP/1.1 501 Not Implemented\r\n").await;
+
+    let mut bad_huge_method = vec![b'A'; 64];
+    bad_huge_method.push(b'(');
+    bad_huge_method.extend(std::iter::repeat_n(b'A', 100 * 1024));
+    bad_huge_method.extend_from_slice(b" /spec HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    send_expect_status(addr, &bad_huge_method, "HTTP/1.1 400 Bad Request\r\n").await;
+
+    let mut huge_uri = b"GET /".to_vec();
+    huge_uri.extend(std::iter::repeat_n(b'a', 100 * 1024));
+    huge_uri.extend_from_slice(b" HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    send_expect_status(addr, &huge_uri, "HTTP/1.1 414 URI Too Long\r\n").await;
+
+    // Request-line validation takes precedence over oversized headers.
+    let mut h2_with_big_hdrs = b"GET /spec HTTP/2.0\r\nHost: localhost\r\nX-Big: ".to_vec();
+    h2_with_big_hdrs.extend(std::iter::repeat_n(b'x', REQUEST_HEADER_SIZE * 2));
+    h2_with_big_hdrs.extend_from_slice(b"\r\n\r\n");
+    send_expect_status(
+        addr,
+        &h2_with_big_hdrs,
+        "HTTP/1.1 505 HTTP Version Not Supported\r\n",
+    )
+    .await;
+
+    let mut star_with_big_hdrs = b"GET * HTTP/1.1\r\nHost: localhost\r\nX-Big: ".to_vec();
+    star_with_big_hdrs.extend(std::iter::repeat_n(b'x', REQUEST_HEADER_SIZE * 2));
+    star_with_big_hdrs.extend_from_slice(b"\r\n\r\n");
+    send_expect_status(
+        addr,
+        &star_with_big_hdrs,
+        "HTTP/1.1 405 Method Not Allowed\r\n",
+    )
+    .await;
 
     // 3. Large upload followed immediately by a pipelined small request (exercises buffer growth + shrink)
     {

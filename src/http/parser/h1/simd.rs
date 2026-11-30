@@ -6,11 +6,12 @@
 
 #![cfg(target_arch = "x86_64")]
 
+use crate::constants::{REQUEST_HEADER_SIZE, REQUEST_LINE_SIZE};
 use crate::http::Status as HttpStatus;
 
 use super::head::{
     HEADER_VALUE_MAP, ParseStatus, ParsedHead, SpanSink, TOKEN_MAP, URI_MAP, consume_crlf,
-    parse_method, parse_version, skip_colon_and_ows, trim_trailing_ows,
+    parse_method, parse_version, skip_colon_and_ows, span, trim_trailing_ows, validate_target,
 };
 
 /// Nibble lookup tables for RFC 9110 `tchar` validation via `vpshufb`.
@@ -85,9 +86,10 @@ pub(crate) unsafe fn parse_request_avx512(
 
     let base = buf.as_ptr();
     let end = unsafe { base.add(buf.len()) };
+    let line_end = unsafe { base.add(buf.len().min(REQUEST_LINE_SIZE)) };
 
     // 1. Method
-    let (method, mut ptr) = match unsafe { parse_method(base, end)? } {
+    let (method, mut ptr) = match unsafe { parse_method(base, line_end)? } {
         Some(v) => v,
         None => return Ok(ParseStatus::Partial),
     };
@@ -96,7 +98,7 @@ pub(crate) unsafe fn parse_request_avx512(
     const SLASH_SPACE: u16 = u16::from_ne_bytes(*b"/ ");
     let path_start_off: usize;
     let path_end_off: usize;
-    if unsafe { end.offset_from(ptr) } >= 2
+    if unsafe { line_end.offset_from(ptr) } >= 2
         && unsafe { (ptr as *const u16).read_unaligned() } == SLASH_SPACE
     {
         path_start_off = unsafe { ptr.offset_from(base) as usize };
@@ -107,7 +109,7 @@ pub(crate) unsafe fn parse_request_avx512(
         let v_0x5e = _mm512_set1_epi8(0x5E);
         let path_start = ptr;
         loop {
-            let rem = unsafe { end.offset_from(ptr) as usize };
+            let rem = unsafe { line_end.offset_from(ptr) as usize };
             if rem == 0 {
                 return Ok(ParseStatus::Partial);
             }
@@ -140,20 +142,24 @@ pub(crate) unsafe fn parse_request_avx512(
         ptr = unsafe { ptr.add(1) }; // skip ' '
     }
 
-    // 3. Version + strict CRLF
-    let (version, next_ptr) = match unsafe { parse_version(ptr, end)? } {
+    // 3. Version + strict CRLF + request-target semantics (validated before headers)
+    let (version, next_ptr) = match unsafe { parse_version(ptr, line_end)? } {
         Some(v) => v,
         None => return Ok(ParseStatus::Partial),
     };
+    let (path, query) = validate_target(buf, path_start_off, path_end_off, method)?;
 
-    // 4. Headers
-    match unsafe { parse_headers_avx512_from(base, next_ptr, end, sink)? } {
+    // 4. Headers (bounded by REQUEST_HEADER_SIZE excluding the request line)
+    let rem = unsafe { end.offset_from(next_ptr) as usize };
+    let hdr_end = unsafe { next_ptr.add(rem.min(REQUEST_HEADER_SIZE)) };
+    match unsafe { parse_headers_avx512_from(base, next_ptr, hdr_end, sink)? } {
         ParseStatus::Complete((headers_len, final_ptr)) => {
             let consumed = unsafe { final_ptr.offset_from(base) as usize };
             Ok(ParseStatus::Complete(ParsedHead {
                 method,
-                path_start: path_start_off,
-                path_end: path_end_off,
+                target: span(path_start_off, path_end_off),
+                path,
+                query,
                 version,
                 headers_len,
                 consumed,
@@ -390,9 +396,10 @@ pub(crate) unsafe fn parse_request_avx2(
 
     let base = buf.as_ptr();
     let end = unsafe { base.add(buf.len()) };
+    let line_end = unsafe { base.add(buf.len().min(REQUEST_LINE_SIZE)) };
 
     // 1. Method
-    let (method, mut ptr) = match unsafe { parse_method(base, end)? } {
+    let (method, mut ptr) = match unsafe { parse_method(base, line_end)? } {
         Some(v) => v,
         None => return Ok(ParseStatus::Partial),
     };
@@ -404,7 +411,7 @@ pub(crate) unsafe fn parse_request_avx2(
     const SLASH_SPACE: u16 = u16::from_ne_bytes(*b"/ ");
     let path_start_off: usize;
     let path_end_off: usize;
-    if unsafe { end.offset_from(ptr) } >= 2
+    if unsafe { line_end.offset_from(ptr) } >= 2
         && unsafe { (ptr as *const u16).read_unaligned() } == SLASH_SPACE
     {
         path_start_off = unsafe { ptr.offset_from(base) as usize };
@@ -412,7 +419,7 @@ pub(crate) unsafe fn parse_request_avx2(
         ptr = unsafe { ptr.add(2) };
     } else {
         let path_start = ptr;
-        while unsafe { end.offset_from(ptr) } >= 32 {
+        while unsafe { line_end.offset_from(ptr) } >= 32 {
             let chunk = unsafe { _mm256_loadu_si256(ptr as *const __m256i) };
             let gt_20 = _mm256_cmpgt_epi8(chunk, v_0x20);
             let is_7f = _mm256_cmpeq_epi8(chunk, v_0x7f);
@@ -427,8 +434,8 @@ pub(crate) unsafe fn parse_request_avx2(
             }
             ptr = unsafe { ptr.add(32) };
         }
-        if ptr == end || unsafe { *ptr } != b' ' {
-            while ptr < end {
+        if ptr == line_end || unsafe { *ptr } != b' ' {
+            while ptr < line_end {
                 let b = unsafe { *ptr };
                 if URI_MAP[b as usize] == 0 {
                     if b == b' ' {
@@ -439,7 +446,7 @@ pub(crate) unsafe fn parse_request_avx2(
                 ptr = unsafe { ptr.add(1) };
             }
         }
-        if ptr == end {
+        if ptr == line_end {
             return Ok(ParseStatus::Partial);
         }
         if ptr == path_start {
@@ -450,20 +457,24 @@ pub(crate) unsafe fn parse_request_avx2(
         ptr = unsafe { ptr.add(1) }; // skip ' '
     }
 
-    // 3. Version + strict CRLF
-    let (version, next_ptr) = match unsafe { parse_version(ptr, end)? } {
+    // 3. Version + strict CRLF + request-target semantics (validated before headers)
+    let (version, next_ptr) = match unsafe { parse_version(ptr, line_end)? } {
         Some(v) => v,
         None => return Ok(ParseStatus::Partial),
     };
+    let (path, query) = validate_target(buf, path_start_off, path_end_off, method)?;
 
-    // 4. Headers
-    match unsafe { parse_headers_avx2_from(base, next_ptr, end, sink)? } {
+    // 4. Headers (bounded by REQUEST_HEADER_SIZE excluding the request line)
+    let rem = unsafe { end.offset_from(next_ptr) as usize };
+    let hdr_end = unsafe { next_ptr.add(rem.min(REQUEST_HEADER_SIZE)) };
+    match unsafe { parse_headers_avx2_from(base, next_ptr, hdr_end, sink)? } {
         ParseStatus::Complete((headers_len, final_ptr)) => {
             let consumed = unsafe { final_ptr.offset_from(base) as usize };
             Ok(ParseStatus::Complete(ParsedHead {
                 method,
-                path_start: path_start_off,
-                path_end: path_end_off,
+                target: span(path_start_off, path_end_off),
+                path,
+                query,
                 version,
                 headers_len,
                 consumed,
@@ -768,8 +779,9 @@ pub(crate) unsafe fn parse_request_sse2(
 
     let base = buf.as_ptr();
     let end = unsafe { base.add(buf.len()) };
+    let line_end = unsafe { base.add(buf.len().min(REQUEST_LINE_SIZE)) };
 
-    let (method, mut ptr) = match unsafe { parse_method(base, end)? } {
+    let (method, mut ptr) = match unsafe { parse_method(base, line_end)? } {
         Some(v) => v,
         None => return Ok(ParseStatus::Partial),
     };
@@ -781,7 +793,7 @@ pub(crate) unsafe fn parse_request_sse2(
     const SLASH_SPACE: u16 = u16::from_ne_bytes(*b"/ ");
     let path_start_off: usize;
     let path_end_off: usize;
-    if unsafe { end.offset_from(ptr) } >= 2
+    if unsafe { line_end.offset_from(ptr) } >= 2
         && unsafe { (ptr as *const u16).read_unaligned() } == SLASH_SPACE
     {
         path_start_off = unsafe { ptr.offset_from(base) as usize };
@@ -789,7 +801,7 @@ pub(crate) unsafe fn parse_request_sse2(
         ptr = unsafe { ptr.add(2) };
     } else {
         let path_start = ptr;
-        while unsafe { end.offset_from(ptr) } >= 16 {
+        while unsafe { line_end.offset_from(ptr) } >= 16 {
             let chunk = unsafe { _mm_loadu_si128(ptr as *const __m128i) };
             let gt_20 = _mm_cmpgt_epi8(chunk, v_0x20);
             let is_7f = _mm_cmpeq_epi8(chunk, v_0x7f);
@@ -804,8 +816,8 @@ pub(crate) unsafe fn parse_request_sse2(
             }
             ptr = unsafe { ptr.add(16) };
         }
-        if ptr == end || unsafe { *ptr } != b' ' {
-            while ptr < end {
+        if ptr == line_end || unsafe { *ptr } != b' ' {
+            while ptr < line_end {
                 let b = unsafe { *ptr };
                 if URI_MAP[b as usize] == 0 {
                     if b == b' ' {
@@ -816,7 +828,7 @@ pub(crate) unsafe fn parse_request_sse2(
                 ptr = unsafe { ptr.add(1) };
             }
         }
-        if ptr == end {
+        if ptr == line_end {
             return Ok(ParseStatus::Partial);
         }
         if ptr == path_start {
@@ -827,20 +839,24 @@ pub(crate) unsafe fn parse_request_sse2(
         ptr = unsafe { ptr.add(1) };
     }
 
-    // 3. Version + strict CRLF
-    let (version, next_ptr) = match unsafe { parse_version(ptr, end)? } {
+    // 3. Version + strict CRLF + request-target semantics (validated before headers)
+    let (version, next_ptr) = match unsafe { parse_version(ptr, line_end)? } {
         Some(v) => v,
         None => return Ok(ParseStatus::Partial),
     };
+    let (path, query) = validate_target(buf, path_start_off, path_end_off, method)?;
 
-    // 4. Headers
-    match unsafe { parse_headers_sse2_from(base, next_ptr, end, sink)? } {
+    // 4. Headers (bounded by REQUEST_HEADER_SIZE excluding the request line)
+    let rem = unsafe { end.offset_from(next_ptr) as usize };
+    let hdr_end = unsafe { next_ptr.add(rem.min(REQUEST_HEADER_SIZE)) };
+    match unsafe { parse_headers_sse2_from(base, next_ptr, hdr_end, sink)? } {
         ParseStatus::Complete((headers_len, final_ptr)) => {
             let consumed = unsafe { final_ptr.offset_from(base) as usize };
             Ok(ParseStatus::Complete(ParsedHead {
                 method,
-                path_start: path_start_off,
-                path_end: path_end_off,
+                target: span(path_start_off, path_end_off),
+                path,
+                query,
                 version,
                 headers_len,
                 consumed,

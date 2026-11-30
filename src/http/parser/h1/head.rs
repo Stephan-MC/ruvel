@@ -7,7 +7,7 @@ use core::mem::MaybeUninit;
 #[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use crate::constants::{MAX_REQUEST_HEADERS, REQUEST_HEADER_SIZE};
+use crate::constants::{MAX_REQUEST_HEADERS, REQUEST_HEADER_SIZE, REQUEST_LINE_SIZE};
 use crate::http::Method;
 use crate::http::Status as HttpStatus;
 use crate::http::parser::semantics;
@@ -83,7 +83,7 @@ impl Span {
 }
 
 #[inline(always)]
-fn span(a: usize, b: usize) -> Span {
+pub(crate) fn span(a: usize, b: usize) -> Span {
     Span {
         start: a as u32,
         end: b as u32,
@@ -169,11 +169,21 @@ impl<'a> SpanSink<'a> {
 /// Raw offsets returned by the SIMD/scalar request-head scanner.
 pub(crate) struct ParsedHead {
     pub method: Method,
-    pub path_start: usize,
-    pub path_end: usize,
+    pub target: Span,
+    pub path: Span,
+    pub query: Span,
     pub version: u8,
     pub headers_len: usize,
     pub consumed: usize,
+}
+
+/// Result of bounded head parsing on a potentially incomplete buffer.
+pub(crate) enum HeadScan {
+    /// Complete, validated head of `usize` bytes.
+    Complete(usize),
+    /// Incomplete head within limits; `line_len` is `0` while still reading the request line
+    /// or the exact byte offset where headers begin once the request line has been validated.
+    Incomplete { line_len: usize, scanned: usize },
 }
 
 // RFC 9110 tchar lookup table shared with `http::Method` (1 = valid tchar, 0 = invalid).
@@ -550,19 +560,31 @@ unsafe fn parse_headers_scalar(
     Ok(ParseStatus::Complete((count, ptr)))
 }
 
-/// Core scalar request parser (fallback on non-`x86_64` and `< 16`-byte inputs).
+enum LineParse {
+    Complete {
+        method: Method,
+        target: Span,
+        path: Span,
+        query: Span,
+        version: u8,
+        next_off: usize,
+    },
+    PartialMethod,
+    PartialTargetOrVersion,
+}
+
+/// Scalar HTTP/1.x request-line parser (`METHOD SP target SP HTTP/1.x\r\n` + target validation).
+///
+/// Shared by `parse_request_scalar`, `validate_request_line`, and `classify_oversized_request_line`.
 #[inline]
-unsafe fn parse_request_scalar(
-    buf: &[u8],
-    sink: &mut SpanSink<'_>,
-) -> Result<ParseStatus<ParsedHead>, HttpStatus> {
+unsafe fn parse_request_line_scalar(buf: &[u8]) -> Result<LineParse, HttpStatus> {
     const SLASH_SPACE: u16 = u16::from_ne_bytes(*b"/ ");
     let base = buf.as_ptr();
     let end = unsafe { base.add(buf.len()) };
 
     let (method, mut ptr) = match unsafe { parse_method(base, end)? } {
         Some(v) => v,
-        None => return Ok(ParseStatus::Partial),
+        None => return Ok(LineParse::PartialMethod),
     };
 
     let path_start_off: usize;
@@ -586,7 +608,7 @@ unsafe fn parse_request_scalar(
             ptr = unsafe { ptr.add(1) };
         }
         if ptr == end {
-            return Ok(ParseStatus::Partial);
+            return Ok(LineParse::PartialTargetOrVersion);
         }
         if ptr == path_start {
             return Err(HttpStatus::BadRequest);
@@ -598,16 +620,55 @@ unsafe fn parse_request_scalar(
 
     let (version, next_ptr) = match unsafe { parse_version(ptr, end)? } {
         Some(v) => v,
-        None => return Ok(ParseStatus::Partial),
+        None => return Ok(LineParse::PartialTargetOrVersion),
     };
 
-    match unsafe { parse_headers_scalar(base, next_ptr, end, sink)? } {
+    let (path, query) = validate_target(buf, path_start_off, path_end_off, method)?;
+    let next_off = unsafe { next_ptr.offset_from(base) as usize };
+    Ok(LineParse::Complete {
+        method,
+        target: span(path_start_off, path_end_off),
+        path,
+        query,
+        version,
+        next_off,
+    })
+}
+
+/// Core scalar request parser (fallback on non-`x86_64` and `< 16`-byte inputs).
+#[inline]
+unsafe fn parse_request_scalar(
+    buf: &[u8],
+    sink: &mut SpanSink<'_>,
+) -> Result<ParseStatus<ParsedHead>, HttpStatus> {
+    let line_limit = buf.len().min(REQUEST_LINE_SIZE);
+    let (method, target, path, query, version, next_off) =
+        match unsafe { parse_request_line_scalar(&buf[..line_limit])? } {
+            LineParse::Complete {
+                method,
+                target,
+                path,
+                query,
+                version,
+                next_off,
+            } => (method, target, path, query, version, next_off),
+            LineParse::PartialMethod | LineParse::PartialTargetOrVersion => {
+                return Ok(ParseStatus::Partial);
+            }
+        };
+
+    let base = buf.as_ptr();
+    let next_ptr = unsafe { base.add(next_off) };
+    let hdr_end = unsafe { next_ptr.add((buf.len() - next_off).min(REQUEST_HEADER_SIZE)) };
+
+    match unsafe { parse_headers_scalar(base, next_ptr, hdr_end, sink)? } {
         ParseStatus::Complete((headers_len, final_ptr)) => {
             let consumed = unsafe { final_ptr.offset_from(base) as usize };
             Ok(ParseStatus::Complete(ParsedHead {
                 method,
-                path_start: path_start_off,
-                path_end: path_end_off,
+                target,
+                path,
+                query,
                 version,
                 headers_len,
                 consumed,
@@ -666,65 +727,132 @@ unsafe fn dispatch_parse_headers(
     unsafe { parse_headers_scalar(base, ptr, end, sink) }
 }
 
+/// Find the offset immediately after the next `\r\n` starting from byte `from`, rejecting bare `\n`.
+#[allow(clippy::result_unit_err)]
+fn find_next_crlf(data: &[u8], from: usize) -> Result<Option<usize>, ()> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+
+    if from >= data.len() {
+        return Ok(None);
+    }
+    let mut lf = None;
+    let mut j = from;
+    let (chunks, rem) = data[from..].as_chunks::<8>();
+    for chunk in chunks {
+        let v = u64::from_le_bytes(*chunk);
+        let x = v ^ 0x0A0A_0A0A_0A0A_0A0A;
+        let m = x.wrapping_sub(LO) & !x & HI;
+        if m != 0 {
+            lf = Some(j + (m.trailing_zeros() >> 3) as usize);
+            break;
+        }
+        j += 8;
+    }
+    let lf = match lf {
+        Some(pos) => pos,
+        None => match rem.iter().position(|&b| b == b'\n') {
+            Some(p) => j + p,
+            None => return Ok(None),
+        },
+    };
+    if lf == 0 || data[lf - 1] != b'\r' {
+        return Err(());
+    }
+    Ok(Some(lf + 1))
+}
+
 /// Find the end of the HTTP head (`\r\n\r\n`) starting from byte `from`, rejecting bare `\n`.
 ///
 /// Used only on fragmented heads (`scanned > 0`) and on the cold error classification path.
 #[allow(clippy::result_unit_err)]
 pub(crate) fn find_head_end(data: &[u8], from: usize) -> Result<Option<usize>, ()> {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-
     let mut i = from;
-    while i < data.len() {
-        let mut lf = None;
-        let mut j = i;
-        let (chunks, rem) = data[i..].as_chunks::<8>();
-        for chunk in chunks {
-            let v = u64::from_le_bytes(*chunk);
-            let x = v ^ 0x0A0A_0A0A_0A0A_0A0A;
-            let m = x.wrapping_sub(LO) & !x & HI;
-            if m != 0 {
-                lf = Some(j + (m.trailing_zeros() >> 3) as usize);
-                break;
-            }
-            j += 8;
+    while let Some(next) = find_next_crlf(data, i)? {
+        if next >= 4 && data[next - 4] == b'\r' && data[next - 3] == b'\n' {
+            return Ok(Some(next));
         }
-        let lf = match lf {
-            Some(pos) => pos,
-            None => match rem.iter().position(|&b| b == b'\n') {
-                Some(p) => j + p,
-                None => return Ok(None),
-            },
-        };
-        if lf == 0 || data[lf - 1] != b'\r' {
-            return Err(());
-        }
-        if lf >= 3 && data[lf - 3] == b'\r' && data[lf - 2] == b'\n' {
-            return Ok(Some(lf + 1));
-        }
-        i = lf + 1;
+        i = next;
     }
     Ok(None)
 }
 
-/// Classify a head-parse error against raw buffered bytes up to `REQUEST_HEADER_SIZE`.
-///
-/// Returns `Ok(scan_limit)` when `data` is an incomplete head below `REQUEST_HEADER_SIZE`
-/// with no bare `\n`, or `Err(HttpStatus)` when terminal.
+/// Validate a complete `\r\n`-terminated request line (`<= REQUEST_LINE_SIZE`).
 #[cold]
 #[inline(never)]
-pub(crate) fn classify_head_error(data: &[u8], status: HttpStatus) -> Result<usize, HttpStatus> {
-    let scan_limit = data.len().min(REQUEST_HEADER_SIZE);
-    match find_head_end(&data[..scan_limit], 0) {
-        Err(()) => Err(HttpStatus::BadRequest),
-        Ok(None) => {
-            if data.len() >= REQUEST_HEADER_SIZE {
-                Err(HttpStatus::RequestHeaderFieldsTooLarge)
-            } else {
-                Ok(scan_limit)
+fn validate_request_line(line: &[u8]) -> Result<(), HttpStatus> {
+    match unsafe { parse_request_line_scalar(line)? } {
+        LineParse::Complete { next_off, .. } if next_off == line.len() => Ok(()),
+        _ => Err(HttpStatus::BadRequest),
+    }
+}
+
+/// Classify an oversized request line that did not terminate with `\r\n` within `REQUEST_LINE_SIZE`.
+#[cold]
+#[inline(never)]
+fn classify_oversized_request_line(prefix: &[u8]) -> HttpStatus {
+    match unsafe { parse_request_line_scalar(prefix) } {
+        Err(status) => status,
+        Ok(LineParse::PartialMethod) => HttpStatus::NotImplemented,
+        Ok(LineParse::PartialTargetOrVersion) => HttpStatus::UriTooLong,
+        Ok(LineParse::Complete { .. }) => HttpStatus::BadRequest,
+    }
+}
+
+/// Advance two-stage head framing from `(line_len, scanned)`:
+/// 1. Request line up to `REQUEST_LINE_SIZE`, validated immediately on `\r\n` or cap.
+/// 2. Header section up to `REQUEST_HEADER_SIZE`, starting at `line_len`.
+#[cold]
+#[inline(never)]
+fn advance_head_framing(
+    data: &[u8],
+    line_len: &mut usize,
+    scanned: &mut usize,
+) -> Result<Option<usize>, HttpStatus> {
+    if *line_len == 0 {
+        let line_limit = data.len().min(REQUEST_LINE_SIZE);
+        match find_next_crlf(&data[..line_limit], *scanned) {
+            Err(()) => return Err(HttpStatus::BadRequest),
+            Ok(None) => {
+                if data.len() >= REQUEST_LINE_SIZE {
+                    return Err(classify_oversized_request_line(&data[..REQUEST_LINE_SIZE]));
+                }
+                *scanned = line_limit;
+                return Ok(None);
+            }
+            Ok(Some(end)) => {
+                validate_request_line(&data[..end])?;
+                *line_len = end;
+                *scanned = end;
             }
         }
-        Ok(Some(_)) => Err(status),
+    }
+
+    let head_cap = *line_len + REQUEST_HEADER_SIZE;
+    let scan_limit = data.len().min(head_cap);
+    match find_head_end(&data[..scan_limit], *scanned) {
+        Err(()) => Err(HttpStatus::BadRequest),
+        Ok(None) => {
+            if data.len() >= head_cap {
+                Err(HttpStatus::RequestHeaderFieldsTooLarge)
+            } else {
+                *scanned = scan_limit;
+                Ok(None)
+            }
+        }
+        Ok(Some(head_len)) => Ok(Some(head_len)),
+    }
+}
+
+/// Cold classification path for `Head::parse_bounded` on partial or syntactically failed heads.
+#[cold]
+#[inline(never)]
+fn classify_cold(data: &[u8], err: Option<HttpStatus>) -> Result<HeadScan, HttpStatus> {
+    let mut line_len = 0;
+    let mut scanned = 0;
+    match advance_head_framing(data, &mut line_len, &mut scanned)? {
+        Some(_) => Err(err.unwrap_or(HttpStatus::BadRequest)),
+        None => Ok(HeadScan::Incomplete { line_len, scanned }),
     }
 }
 
@@ -788,9 +916,9 @@ impl Head {
     /// `b` must be exactly the head, including the final `\r\n\r\n`.
     #[inline]
     pub fn parse(&mut self, b: &[u8]) -> Result<(), HttpStatus> {
-        match self.parse_inner::<true>(b)? {
-            Some(_) => Ok(()),
-            None => Err(HttpStatus::BadRequest),
+        match self.parse_bounded(b)? {
+            HeadScan::Complete(len) if len == b.len() => Ok(()),
+            _ => Err(HttpStatus::BadRequest),
         }
     }
 
@@ -800,43 +928,44 @@ impl Head {
     /// leaving any trailing body or pipelined bytes untouched.
     #[inline]
     pub fn parse_prefix(&mut self, b: &[u8]) -> Result<usize, HttpStatus> {
-        match self.parse_inner::<false>(b)? {
-            Some(len) => Ok(len),
-            None => Err(HttpStatus::BadRequest),
+        match self.parse_bounded(b)? {
+            HeadScan::Complete(len) => Ok(len),
+            HeadScan::Incomplete { .. } => Err(HttpStatus::BadRequest),
         }
     }
 
-    /// Parse a request head from the leading prefix of `b`, returning `Ok(None)` when
-    /// `b` is a valid incomplete prefix, `Ok(Some(consumed))` on completion, or `Err(HttpStatus)`
-    /// on syntax/limit violations.
+    /// Single-pass bounded head parse enforcing `REQUEST_LINE_SIZE` on the request line first
+    /// and `REQUEST_HEADER_SIZE` strictly on the header section.
     #[inline]
-    pub(crate) fn parse_prefix_status(&mut self, b: &[u8]) -> Result<Option<usize>, HttpStatus> {
-        self.parse_inner::<false>(b)
-    }
-
-    #[inline]
-    fn parse_inner<const EXACT: bool>(&mut self, b: &[u8]) -> Result<Option<usize>, HttpStatus> {
-        if b.len() > u32::MAX as usize {
-            return Err(HttpStatus::RequestHeaderFieldsTooLarge);
-        }
+    pub(crate) fn parse_bounded(&mut self, data: &[u8]) -> Result<HeadScan, HttpStatus> {
         let mut sink = SpanSink::new(&mut self.hdrs);
-        let parsed = match unsafe { dispatch_parse(b, &mut sink)? } {
-            ParseStatus::Complete(p) => p,
-            ParseStatus::Partial => return Ok(None),
+        match unsafe { dispatch_parse(data, &mut sink) } {
+            Ok(ParseStatus::Complete(parsed)) => {
+                self.finalize_parsed(data, parsed).map(HeadScan::Complete)
+            }
+            Ok(ParseStatus::Partial) => classify_cold(data, None),
+            Err(status) => classify_cold(data, Some(status)),
+        }
+    }
+
+    /// Resumable head parse for connections whose head arrived across multiple reads.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn parse_fragmented(
+        &mut self,
+        data: &[u8],
+        line_len: &mut usize,
+        scanned: &mut usize,
+    ) -> Result<Option<usize>, HttpStatus> {
+        let Some(head_len) = advance_head_framing(data, line_len, scanned)? else {
+            return Ok(None);
         };
-        self.finalize_parsed::<EXACT>(b, parsed).map(Some)
+        self.parse(&data[..head_len])?;
+        Ok(Some(head_len))
     }
 
     #[inline]
-    fn finalize_parsed<const EXACT: bool>(
-        &mut self,
-        b: &[u8],
-        parsed: ParsedHead,
-    ) -> Result<usize, HttpStatus> {
-        if EXACT && parsed.consumed != b.len() {
-            return Err(HttpStatus::BadRequest);
-        }
-
+    fn finalize_parsed(&mut self, b: &[u8], parsed: ParsedHead) -> Result<usize, HttpStatus> {
         // SAFETY: `dispatch_parse` guarantees `parsed.headers_len <= MAX_REQUEST_HEADERS` and
         // all `self.hdrs[..parsed.headers_len]` slots were initialized.
         self.len = parsed.headers_len;
@@ -846,16 +975,9 @@ impl Head {
         self.expect_100_continue = false;
 
         self.method = parsed.method;
-
-        let (t0, t1) = (parsed.path_start, parsed.path_end);
-        let (path, query) = if b[t0] == b'/' {
-            validate_origin_target(b, t0, t1)?
-        } else {
-            validate_non_origin_target(b, t0, t1, self.method)?
-        };
-        self.target = span(t0, t1);
-        self.path = path;
-        self.query = query;
+        self.target = parsed.target;
+        self.path = parsed.path;
+        self.query = parsed.query;
 
         // Only what framing and RFC 9112 semantics need is interpreted eagerly; switch on length first.
         let mut host: Option<Span> = None;
@@ -940,9 +1062,6 @@ impl Head {
         b: &[u8],
         backend: TestBackend,
     ) -> Result<Option<usize>, HttpStatus> {
-        if b.len() > u32::MAX as usize {
-            return Err(HttpStatus::RequestHeaderFieldsTooLarge);
-        }
         let mut sink = SpanSink::new(&mut self.hdrs);
         let res = match backend {
             TestBackend::Scalar => unsafe { parse_request_scalar(b, &mut sink) },
@@ -957,7 +1076,7 @@ impl Head {
             ParseStatus::Complete(p) => p,
             ParseStatus::Partial => return Ok(None),
         };
-        self.finalize_parsed::<false>(b, parsed).map(Some)
+        self.finalize_parsed(b, parsed).map(Some)
     }
 }
 
@@ -971,6 +1090,22 @@ pub(crate) enum TestBackend {
     Avx2,
     #[cfg(target_arch = "x86_64")]
     Avx512,
+}
+
+#[inline(always)]
+pub(crate) fn validate_target(
+    b: &[u8],
+    t0: usize,
+    t1: usize,
+    method: Method,
+) -> Result<(Span, Span), HttpStatus> {
+    debug_assert!(t0 < t1 && t1 <= b.len());
+    // SAFETY: Callers guarantee non-empty in-bounds target offsets `[t0..t1)` inside `b`.
+    if unsafe { *b.get_unchecked(t0) } == b'/' {
+        validate_origin_target(b, t0, t1)
+    } else {
+        validate_non_origin_target(b, t0, t1, method)
+    }
 }
 
 #[inline]
