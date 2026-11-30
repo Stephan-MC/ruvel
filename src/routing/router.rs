@@ -29,11 +29,9 @@ pub struct Router {
     middleware_groups: Arc<RwLock<MiddlewareGroupMap>>,
     aliases: Arc<RwLock<MiddlewareAliasMap>>,
 
-    // Cached 404 Fallback and 501 Not Implemented chains with pre-composed global middleware
+    // Cached 404 Fallback chain with pre-composed global middleware
     fallback_handler: HandlerFn,
     fallback_chain: Arc<ArcSwap<HandlerFn>>,
-    not_implemented_handler: HandlerFn,
-    not_implemented_chain: Arc<ArcSwap<HandlerFn>>,
     has_global_middlewares: Arc<AtomicBool>,
 }
 
@@ -45,7 +43,7 @@ impl Default for Router {
 
 impl Router {
     pub fn new() -> Self {
-        // Allocate the 404 and 501 handlers ONCE at application boot
+        // Allocate the 404 handler ONCE at application boot
         let fallback_handler: HandlerFn = Arc::new(|_req| {
             Box::pin(async {
                 Response::with_body(
@@ -57,18 +55,6 @@ impl Router {
         });
         let fallback_chain = Arc::new(ArcSwap::from_pointee(Arc::clone(&fallback_handler)));
 
-        let not_implemented_handler: HandlerFn = Arc::new(|_req| {
-            Box::pin(async {
-                Response::with_body(
-                    Status::NotImplemented,
-                    "text/plain; charset=utf-8",
-                    b"501 Not Implemented".to_vec(),
-                )
-            })
-        });
-        let not_implemented_chain =
-            Arc::new(ArcSwap::from_pointee(Arc::clone(&not_implemented_handler)));
-
         Self {
             static_routes: FxHashMap::default(),
             routes: Segment::new(),
@@ -77,8 +63,6 @@ impl Router {
             aliases: Arc::new(RwLock::new(HashMap::new())),
             fallback_handler,
             fallback_chain,
-            not_implemented_handler,
-            not_implemented_chain,
             has_global_middlewares: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -87,20 +71,12 @@ impl Router {
         if global.is_empty() {
             self.fallback_chain
                 .store(Arc::new(Arc::clone(&self.fallback_handler)));
-            self.not_implemented_chain
-                .store(Arc::new(Arc::clone(&self.not_implemented_handler)));
             self.has_global_middlewares.store(false, Ordering::Release);
         } else {
             let fallback_chain = Pipeline::new()
                 .append(global.iter().cloned())
                 .compose(Arc::clone(&self.fallback_handler));
             self.fallback_chain.store(Arc::new(fallback_chain));
-
-            let not_implemented_chain = Pipeline::new()
-                .append(global.iter().cloned())
-                .compose(Arc::clone(&self.not_implemented_handler));
-            self.not_implemented_chain
-                .store(Arc::new(not_implemented_chain));
 
             self.has_global_middlewares.store(true, Ordering::Release);
         }
@@ -420,16 +396,8 @@ impl Router {
             return (route.chain)(req);
         }
 
-        // Unrecognized HTTP method not matched by any route: 501 Not Implemented (RFC 9110 §9.1).
-        if req.method.is_other() {
-            if !self.has_global_middlewares.load(Ordering::Acquire) {
-                return (self.not_implemented_handler)(req);
-            }
-            let guard = self.not_implemented_chain.load();
-            return (***guard)(req);
-        }
-
-        // Known method missed, but path exists for other methods: 405 Method Not Allowed + Allow.
+        // Method missed, but path exists for other methods: 405 Method Not Allowed + Allow.
+        // (Unrecognized methods never reach the router: the parser rejects them with 501.)
         let mut allowed = Vec::new();
         self.routes.collect_allowed_methods(trimmed, &mut allowed);
         if !allowed.is_empty() {

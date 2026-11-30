@@ -173,23 +173,8 @@ pub(crate) struct ParsedHead {
     pub consumed: usize,
 }
 
-// RFC 9110 tchar lookup table (1 = valid tchar, 0 = invalid)
-pub(crate) const TOKEN_MAP: [u8; 256] = const {
-    let mut map = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let b = i as u8;
-        if matches!(
-            b,
-            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
-                | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
-        ) {
-            map[i] = 1;
-        }
-        i += 1;
-    }
-    map
-};
+// RFC 9110 tchar lookup table shared with `http::Method` (1 = valid tchar, 0 = invalid).
+pub(crate) use crate::http::parser::semantics::TOKEN_MAP;
 
 // Fast request-target byte table (`0x21..=0x7E`); semantic URI rules are enforced after scanning.
 pub(crate) const URI_MAP: [u8; 256] = const {
@@ -298,7 +283,7 @@ pub(crate) unsafe fn parse_method(
             }
             let slice =
                 unsafe { core::slice::from_raw_parts(start, ptr.offset_from(start) as usize) };
-            let method = Method::from_bytes(slice).ok_or(HttpStatus::NotImplemented)?;
+            let method = Method::from_bytes(slice)?;
             return Ok(Some((method, unsafe { ptr.add(1) })));
         }
         if TOKEN_MAP[b as usize] == 0 {

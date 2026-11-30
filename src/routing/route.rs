@@ -318,60 +318,27 @@ impl Constraint {
     }
 }
 
-const STANDARD_METHOD_NAMES: [&str; 9] = [
+const STANDARD_METHOD_NAMES: [&str; Method::COUNT] = [
     "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT",
 ];
 
-type CustomMethodRoutes = Vec<(Method, Arc<Route>)>;
-
 /// Compact inline storage for routes keyed by HTTP method at a terminal path or segment.
+///
+/// Indexed directly by the `#[repr(u8)]` [`Method`] discriminant.
 #[derive(Clone, Default)]
 pub struct MethodSlots {
-    standard: [Option<Arc<Route>>; 9],
-    other: Option<Box<CustomMethodRoutes>>,
+    standard: [Option<Arc<Route>>; Method::COUNT],
 }
 
 impl MethodSlots {
     #[inline]
-    fn slot_index(method: &Method) -> Option<usize> {
-        match method {
-            Method::Get => Some(0),
-            Method::Post => Some(1),
-            Method::Put => Some(2),
-            Method::Delete => Some(3),
-            Method::Patch => Some(4),
-            Method::Head => Some(5),
-            Method::Options => Some(6),
-            Method::Trace => Some(7),
-            Method::Connect => Some(8),
-            Method::Other(..) => None,
-        }
-    }
-
     pub fn insert(&mut self, method: Method, route: Arc<Route>) {
-        match Self::slot_index(&method) {
-            Some(idx) => self.standard[idx] = Some(route),
-            None => {
-                let list = self.other.get_or_insert_with(|| Box::new(Vec::new()));
-                if let Some((_, existing)) = list.iter_mut().find(|(k, _)| *k == method) {
-                    *existing = route;
-                } else {
-                    list.push((method, route));
-                }
-            }
-        }
+        self.standard[method as usize] = Some(route);
     }
 
     #[inline]
     pub fn get(&self, method: &Method) -> Option<&Route> {
-        match Self::slot_index(method) {
-            Some(idx) => self.standard[idx].as_deref(),
-            None => self.other.as_ref().and_then(|list| {
-                list.iter()
-                    .find(|(k, _)| k == method)
-                    .map(|(_, r)| r.as_ref())
-            }),
-        }
+        self.standard[*method as usize].as_deref()
     }
 
     /// Collect all HTTP method names registered at this node into `out` without duplicates.
@@ -381,14 +348,6 @@ impl MethodSlots {
                 let name = STANDARD_METHOD_NAMES[idx];
                 if !out.contains(&name) {
                     out.push(name);
-                }
-            }
-        }
-        if let Some(ref list) = self.other {
-            for (method, _) in list.iter() {
-                let s = method.as_str();
-                if !out.contains(&s) {
-                    out.push(s);
                 }
             }
         }

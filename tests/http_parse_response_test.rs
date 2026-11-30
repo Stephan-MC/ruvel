@@ -366,16 +366,24 @@ fn test_request_parse_head_options_trace_and_connect_methods() {
         assert_eq!(consumed, raw.len());
         assert_eq!(req.method, expected_method);
         assert_eq!(req.method.to_string(), expected_display);
-        assert_eq!(Method::from(expected_display), expected_method);
+        assert_eq!(Method::try_from(expected_display), Ok(expected_method));
+        assert_eq!(expected_display.parse::<Method>(), Ok(expected_method));
+        assert_eq!(
+            Method::try_from(expected_display.as_bytes()),
+            Ok(expected_method)
+        );
         assert_eq!(req.path, expected_path);
     }
 
-    let purge = Method::from("PURGE");
-    assert_eq!(purge, Method::other(b"PURGE").unwrap());
-    assert!(purge.is_other());
-    assert_eq!(purge.as_str(), "PURGE");
-    assert_eq!(purge.to_string(), "PURGE");
-    assert!(Method::other(&[b'A'; 24]).is_none());
+    // Valid RFC 9110 tokens that are not supported methods -> 501
+    for unknown in ["PURGE", "get", "BREW", &"A".repeat(24)] {
+        assert_eq!(Method::try_from(unknown), Err(Status::NotImplemented));
+        assert_eq!(unknown.parse::<Method>(), Err(Status::NotImplemented));
+    }
+    // Malformed tokens -> 400
+    for malformed in ["", "G(T", "GET "] {
+        assert_eq!(Method::try_from(malformed), Err(Status::BadRequest));
+    }
 }
 
 #[test]
@@ -896,9 +904,6 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
                     Response::no_content().header("Allow", "GET, HEAD, POST, OPTIONS")
                 });
                 router.post("/spec", |req| async move { Response::ok().bytes(req.body) });
-                router.r#match(&[Method::from("PURGE")], "/purge", |_req| async {
-                    Response::ok().text("purged")
-                });
             });
         })
         .create();
@@ -961,15 +966,6 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
             );
             assert_eq!(body, *payload, "{label} body mismatch");
         }
-
-        // Custom method registered explicitly succeeds
-        stream
-            .write_all(b"PURGE /purge HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .expect("write PURGE");
-        let (purge_h, purge_b) = read_http_response(&mut stream, &mut resp_buf).await;
-        assert!(purge_h.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert_eq!(purge_b, b"purged");
 
         // Expect: 100-continue waits for interim response, then echoes binary body
         let continue_payload: Vec<u8> = (0..1024).map(|i| (255 - (i & 0xFF)) as u8).collect();
@@ -1038,22 +1034,6 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
         assert!(h405.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
         assert!(h405.contains("Allow:"));
         assert!(h405.contains("POST"));
-
-        // Lowercase "get" & unknown method "BREW" -> 501 Not Implemented (case-sensitive)
-        for bad_method_req in [
-            &b"get /spec HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
-            &b"BREW /spec HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
-        ] {
-            stream
-                .write_all(bad_method_req)
-                .await
-                .expect("write unknown method");
-            let (h501, _) = read_http_response(&mut stream, &mut resp_buf).await;
-            assert!(
-                h501.starts_with("HTTP/1.1 501 Not Implemented\r\n"),
-                "expected 501, got {h501:?}"
-            );
-        }
     }
 
     // 2. Protocol & limit error status mapping on fresh connections
@@ -1135,6 +1115,16 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
         "HTTP/1.1 501 Not Implemented\r\n",
     )
     .await;
+
+    // Unrecognized (but syntactically valid) methods are rejected by the parser with 501 +
+    // `Connection: close`, including lowercase `get` (methods are case-sensitive).
+    for unknown_method_req in [
+        &b"get /spec HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
+        &b"BREW /spec HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
+        &b"PURGE /spec HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
+    ] {
+        send_expect_status(addr, unknown_method_req, "HTTP/1.1 501 Not Implemented\r\n").await;
+    }
 
     // 3. Large upload followed immediately by a pipelined small request (exercises buffer growth + shrink)
     {
