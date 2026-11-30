@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.1](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.18.0...ruvel-v0.18.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **http:** return 400 Bad Request for HTTP/2 PRI connection preface ([aa217be](https://github.com/Stephan-MC/ruvel/commit/aa217be75766df215a7e01d3effe5f551a38fe40))
+
 ## [0.18.0](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.17.1...ruvel-v0.18.0) (2026-11-30)
 
 
