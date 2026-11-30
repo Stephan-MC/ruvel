@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.18.0](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.17.1...ruvel-v0.18.0) (2026-11-30)
+
+
+### Features
+
+* **http:** separate REQUEST_LINE_SIZE from REQUEST_HEADER_SIZE and validate request line first ([b5c073b](https://github.com/Stephan-MC/ruvel/commit/b5c073bbaad8b1c02fa15056ba536f709881d35d))
+
+
+### Bug Fixes
+
+* **http:** return 405 and close connection for non-OPTIONS * targets ([5153797](https://github.com/Stephan-MC/ruvel/commit/515379715c8bdf77aa8fe209d5cd18a74cd52d06))
+
 ## [0.17.1](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.17.0...ruvel-v0.17.1) (2026-11-30)
 
 
