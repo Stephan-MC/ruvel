@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.1](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.17.0...ruvel-v0.17.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **http:** reject trailing whitespace before CRLF on chunk-size lines ([c0c71e3](https://github.com/Stephan-MC/ruvel/commit/c0c71e318055e2599898b46ca9528fd0fd59afb8))
+
 ## [0.17.0](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.16.0...ruvel-v0.17.0) (2026-11-30)
 
 
