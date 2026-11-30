@@ -1108,6 +1108,19 @@ Cookie: session=abcdef; theme=dark; padding=0123456789abcdef0123456789abcdef\r\n
             parse_slice(bad_long.as_bytes()).err(),
             Some(HttpStatus::BadRequest)
         );
+
+        // RFC 9113 §3.4 HTTP/2 connection preface (`PRI * HTTP/2.0`) -> 400 Bad Request
+        for h2_preface in [
+            &b"PRI * HTTP/2.0\r\n"[..],
+            &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
+        ] {
+            assert_eq!(parse_slice(h2_preface).err(), Some(HttpStatus::BadRequest));
+            assert_eq!(
+                run(h2_preface, usize::MAX).err().and_then(|e| e.status()),
+                Some(HttpStatus::BadRequest)
+            );
+            assert_eq!(status(h2_preface), Some(400));
+        }
     }
 
     #[test]

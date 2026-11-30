@@ -27,8 +27,9 @@ impl Method {
     /// Parse an HTTP [`Method`] from raw wire bytes (case-sensitive, RFC 9110 §9.1).
     ///
     /// - Returns `Ok(Method)` for the 9 standard uppercase HTTP methods.
+    /// - Returns `Err(Status::BadRequest)` (`400`) if `bytes` is empty, contains non-token bytes,
+    ///   or is the reserved HTTP/2 connection preface pseudo-method `PRI` (RFC 9113 §3.4 / §11.6).
     /// - Returns `Err(Status::NotImplemented)` (`501`) for any other valid RFC 9110 token (`1*tchar`).
-    /// - Returns `Err(Status::BadRequest)` (`400`) if `bytes` is empty or contains non-token bytes.
     #[inline]
     pub const fn from_bytes(bytes: &[u8]) -> Result<Self, Status> {
         match bytes {
@@ -40,7 +41,8 @@ impl Method {
             b"PATCH" => Ok(Self::Patch),
             b"OPTIONS" => Ok(Self::Options),
             b"TRACE" => Ok(Self::Trace),
-            b"CONNECT" => Ok(Self::Connect),
+            b"CONNECT" => Err(Status::MethodNotAllowed),
+            b"PRI" => Err(Status::BadRequest),
             _ if is_valid_token(bytes) => Err(Status::NotImplemented),
             _ => Err(Status::BadRequest),
         }
@@ -136,7 +138,7 @@ mod tests {
         for tok in [&b"PURGE"[..], b"get", b"BREW", &[b'A'; 24]] {
             assert_eq!(Method::from_bytes(tok), Err(Status::NotImplemented));
         }
-        for bad in [&b""[..], b"G(T", b"GET ", b"G\x00T", b"GE\xFFT"] {
+        for bad in [&b""[..], b"G(T", b"GET ", b"G\x00T", b"GE\xFFT", b"PRI"] {
             assert_eq!(Method::from_bytes(bad), Err(Status::BadRequest));
         }
     }
