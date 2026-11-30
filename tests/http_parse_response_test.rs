@@ -560,6 +560,14 @@ X-Trailer: ok\r\n\
 
     let malformed_trailer = b"POST /items HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nBadTrailer\r\n\r\n";
     assert!(Request::capture(malformed_trailer).is_err());
+
+    for bad_ws in [
+        &b"POST /items HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n"[..],
+        &b"POST /items HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\t\r\nhello\r\n0\r\n\r\n"[..],
+        &b"POST /items HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0 \r\n\r\n"[..],
+    ] {
+        assert_eq!(Request::capture(bad_ws).err(), Some(Status::BadRequest));
+    }
 }
 
 #[test]
