@@ -911,6 +911,9 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
                 router.options("/spec", |_req| async {
                     Response::no_content().header("Allow", "GET, HEAD, POST, OPTIONS")
                 });
+                router.options("*", |_req| async {
+                    Response::no_content().header("Allow", "OPTIONS")
+                });
                 router.post("/spec", |req| async move { Response::ok().bytes(req.body) });
             });
         })
@@ -1033,6 +1036,30 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
             resp_buf.clear();
         }
 
+        // OPTIONS * succeeds with 204 No Content and keeps the connection alive
+        stream
+            .write_all(b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write OPTIONS *");
+        let mut tmp = [0u8; 512];
+        while !resp_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+                .await
+                .expect("timed out reading OPTIONS * response")
+                .expect("read OPTIONS * response");
+            assert!(n > 0);
+            resp_buf.extend_from_slice(&tmp[..n]);
+        }
+        let sep = resp_buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("OPTIONS * headers");
+        let opt_head = std::str::from_utf8(&resp_buf[..sep + 4]).unwrap();
+        assert!(opt_head.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(opt_head.contains("Allow: OPTIONS\r\n"));
+        assert_eq!(resp_buf.len(), sep + 4);
+        resp_buf.clear();
+
         // DELETE /spec -> 405 Method Not Allowed with Allow header
         stream
             .write_all(b"DELETE /spec HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -1049,7 +1076,7 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
         addr: std::net::SocketAddr,
         raw: &[u8],
         expected_status_line: &str,
-    ) {
+    ) -> String {
         let mut s = TcpStream::connect(addr).await.expect("connect");
         s.write_all(raw).await.expect("write request");
         let mut resp = Vec::new();
@@ -1057,7 +1084,7 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
             .await
             .expect("timed out waiting for error response")
             .expect("read error response");
-        let text = String::from_utf8_lossy(&resp);
+        let text = String::from_utf8_lossy(&resp).into_owned();
         assert!(
             text.starts_with(expected_status_line),
             "expected {expected_status_line:?}, got {text:?}"
@@ -1066,6 +1093,7 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
             !text.starts_with("HTTP/1.1 100"),
             "must not emit 100 Continue before error: {text:?}"
         );
+        text
     }
 
     send_expect_status(
@@ -1132,6 +1160,17 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
         &b"PURGE /spec HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
     ] {
         send_expect_status(addr, unknown_method_req, "HTTP/1.1 501 Not Implemented\r\n").await;
+    }
+
+    // Only OPTIONS may target `*`; any other method targeting `*` returns 405 and closes.
+    for method in [
+        "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "TRACE", "CONNECT",
+    ] {
+        let raw = format!("{method} * HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let text =
+            send_expect_status(addr, raw.as_bytes(), "HTTP/1.1 405 Method Not Allowed\r\n").await;
+        assert!(text.contains("Connection: close\r\n"), "{text:?}");
+        assert!(text.contains("Allow: OPTIONS\r\n"), "{text:?}");
     }
 
     // 3. Large upload followed immediately by a pipelined small request (exercises buffer growth + shrink)
