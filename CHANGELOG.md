@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.2](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.18.1...ruvel-v0.18.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* apply code review fixes across http, routing, container, and config ([df0273e](https://github.com/Stephan-MC/ruvel/commit/df0273e99d1002d58c6bebf509e184fb37e38a79))
+
 ## [0.18.1](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.18.0...ruvel-v0.18.1) (2026-11-30)
 
 
