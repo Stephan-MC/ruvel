@@ -1,7 +1,9 @@
-use super::into_middleware::{IntoMiddleware, MiddlewareItem};
+use super::into_middleware::{IntoMiddleware, MiddlewareOp};
 use super::pending_resource_registrar::PendingResourceRegistration;
-use super::route::{HandlerFn, Route};
-use super::route_registrar::RouteRegistrar;
+use super::route::{
+    HandlerFn, Route, join_route_path, validate_and_normalize_domain, wrap_handler,
+};
+use super::route_registrar::{ANY_METHODS, RouteRegistrar};
 use super::router::Router;
 use crate::contracts::support::Responsable;
 use crate::http::{Controller, Method, Request};
@@ -23,11 +25,10 @@ pub struct PendingRouteRegistrar<'a> {
     path: Option<String>,
     prefix: Option<String>,
     name: Option<String>,
-    domain: Option<String>,
+    domain: Option<Box<str>>,
     wheres: HashMap<String, String>,
     handler: Option<HandlerFn>,
-    middleware: Vec<MiddlewareItem>,
-    excluded_middleware: Vec<String>,
+    middleware_ops: Vec<MiddlewareOp>,
     committed: bool,
 }
 
@@ -43,15 +44,13 @@ impl<'a> PendingRouteRegistrar<'a> {
             domain: None,
             wheres: HashMap::new(),
             handler: None,
-            middleware: Vec::new(),
-            excluded_middleware: Vec::new(),
+            middleware_ops: Vec::new(),
             committed: false,
         }
     }
 
     /// Create a child `PendingRouteRegistrar` that inherits group attributes
-    /// (`prefix`, `name`, `domain`, `wheres`, `middleware`, `excluded_middleware`)
-    /// from the current `PendingRouteRegistrar`.
+    /// (`prefix`, `name`, `domain`, `wheres`, `middleware_ops`) from the current registrar.
     fn inherit_from<'b>(&'b mut self) -> PendingRouteRegistrar<'b> {
         PendingRouteRegistrar {
             router: &mut *self.router,
@@ -62,28 +61,36 @@ impl<'a> PendingRouteRegistrar<'a> {
             domain: self.domain.clone(),
             wheres: self.wheres.clone(),
             handler: None,
-            middleware: self.middleware.clone(),
-            excluded_middleware: self.excluded_middleware.clone(),
+            middleware_ops: self.middleware_ops.clone(),
             committed: false,
         }
     }
 
-    /// Register a route with a single HTTP method on this registrar.
-    pub fn add_route<F, Fut, R>(mut self, method: Method, path: &str, handler: F) -> Self
+    /// Register a route with multiple specific HTTP methods.
+    pub fn r#match<F, Fut, R>(mut self, methods: &[Method], path: &str, handler: F) -> Self
     where
         F: Fn(Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = R> + Send + 'static,
         R: Responsable,
     {
-        let h: HandlerFn = Arc::new(move |req| {
-            let fut = handler(req);
-            Box::pin(async move { fut.await.to_response() })
-        });
-
-        self.methods = vec![method];
+        assert!(
+            self.handler.is_none(),
+            "Cannot attach multiple route handlers to a single PendingRouteRegistrar; register each route separately on the router or inside `.group(|r| ...)`"
+        );
+        self.methods = methods.to_vec();
         self.path = Some(path.to_string());
-        self.handler = Some(h);
+        self.handler = Some(wrap_handler(handler));
         self
+    }
+
+    /// Register a route with a single HTTP method on this registrar.
+    pub fn add_route<F, Fut, R>(self, method: Method, path: &str, handler: F) -> Self
+    where
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: Responsable,
+    {
+        self.r#match(&[method], path, handler)
     }
 
     /// Register a GET route on this registrar.
@@ -166,59 +173,14 @@ impl<'a> PendingRouteRegistrar<'a> {
         self.add_route(Method::Trace, path, handler)
     }
 
-    /// Register a CONNECT route on this registrar.
-    pub fn connect<F, Fut, R>(self, path: &str, handler: F) -> Self
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R> + Send + 'static,
-        R: Responsable,
-    {
-        self.add_route(Method::Connect, path, handler)
-    }
-
     /// Register a route that responds to all standard HTTP methods.
-    pub fn any<F, Fut, R>(mut self, path: &str, handler: F) -> Self
+    pub fn any<F, Fut, R>(self, path: &str, handler: F) -> Self
     where
         F: Fn(Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = R> + Send + 'static,
         R: Responsable,
     {
-        let methods = vec![
-            Method::Get,
-            Method::Head,
-            Method::Post,
-            Method::Put,
-            Method::Patch,
-            Method::Delete,
-            Method::Options,
-        ];
-        let h: HandlerFn = Arc::new(move |req| {
-            let fut = handler(req);
-            Box::pin(async move { fut.await.to_response() })
-        });
-
-        self.methods = methods;
-        self.path = Some(path.to_string());
-        self.handler = Some(h);
-        self
-    }
-
-    /// Register a route with multiple specific HTTP methods.
-    pub fn r#match<F, Fut, R>(mut self, methods: &[Method], path: &str, handler: F) -> Self
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R> + Send + 'static,
-        R: Responsable,
-    {
-        let h: HandlerFn = Arc::new(move |req| {
-            let fut = handler(req);
-            Box::pin(async move { fut.await.to_response() })
-        });
-
-        self.methods = methods.to_vec();
-        self.path = Some(path.to_string());
-        self.handler = Some(h);
-        self
+        self.r#match(ANY_METHODS, path, handler)
     }
 
     /// Attach middleware to this route or route group.
@@ -226,17 +188,24 @@ impl<'a> PendingRouteRegistrar<'a> {
     /// Accepts alias names (`&str`, `String`), slices/arrays/Vecs of aliases,
     /// or `Arc<dyn Middleware>` instances.
     pub fn middleware(mut self, middleware: impl IntoMiddleware) -> Self {
-        self.middleware.extend(middleware.into_middleware_items());
+        self.middleware_ops.extend(
+            middleware
+                .into_middleware_items()
+                .into_iter()
+                .map(MiddlewareOp::Add),
+        );
         self
     }
 
-    /// Exclude specified middleware alias/group names from this route or route group's pipeline.
+    /// Exclude specified middleware aliases, groups, or direct instances from this
+    /// route or route group's pipeline.
     pub fn without_middleware(mut self, middleware: impl IntoMiddleware) -> Self {
-        for item in middleware.into_middleware_items() {
-            if let MiddlewareItem::Alias(name) = item {
-                self.excluded_middleware.push(name);
-            }
-        }
+        self.middleware_ops.extend(
+            middleware
+                .into_middleware_items()
+                .into_iter()
+                .map(MiddlewareOp::Remove),
+        );
         self
     }
 
@@ -244,7 +213,7 @@ impl<'a> PendingRouteRegistrar<'a> {
     pub fn name(mut self, name: impl Into<String>) -> Self {
         let incoming = name.into();
         self.name = Some(match self.name.take() {
-            Some(existing) => format!("{}{}", existing, incoming),
+            Some(existing) => format!("{existing}{incoming}"),
             None => incoming,
         });
         self
@@ -253,26 +222,19 @@ impl<'a> PendingRouteRegistrar<'a> {
     /// Set an additional path prefix for this route or route group.
     pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
         let incoming = prefix.into();
-        self.prefix = Some(match self.prefix.take() {
-            Some(existing) => {
-                let existing_clean = existing.trim_matches('/');
-                let incoming_clean = incoming.trim_matches('/');
-                if existing_clean.is_empty() {
-                    incoming_clean.to_string()
-                } else if incoming_clean.is_empty() {
-                    existing_clean.to_string()
-                } else {
-                    format!("{}/{}", existing_clean, incoming_clean)
-                }
-            }
-            None => incoming,
-        });
+        let joined = join_route_path(self.prefix.as_deref(), &incoming, None);
+        let trimmed = joined.trim_matches('/');
+        self.prefix = (!trimmed.is_empty()).then(|| trimmed.to_string());
         self
     }
 
-    /// Set a domain restriction or metadata for this route or route group.
+    /// Restrict this route or route group to requests matching the given DNS domain or subdomain.
+    ///
+    /// Validates normal domain/subdomain syntax (e.g. `example.com`, `api.example.com`) and
+    /// normalizes to ASCII lowercase at registration time.
     pub fn domain(mut self, domain: impl Into<String>) -> Self {
-        self.domain = Some(domain.into());
+        let raw = domain.into();
+        self.domain = Some(validate_and_normalize_domain(&raw));
         self
     }
 
@@ -318,6 +280,10 @@ impl<'a> PendingRouteRegistrar<'a> {
     where
         F: FnOnce(&mut Self),
     {
+        assert!(
+            self.handler.is_none(),
+            "Cannot call `.group()` on a PendingRouteRegistrar that already has a route handler"
+        );
         self.committed = true;
         callback(&mut self);
     }
@@ -344,47 +310,14 @@ impl<'a> PendingRouteRegistrar<'a> {
         };
 
         let raw_path = self.path.as_deref().unwrap_or("/");
-        let trimmed_path = raw_path.trim_matches('/');
+        let final_path = join_route_path(self.prefix.as_deref(), raw_path, None);
 
-        let final_path = match &self.prefix {
-            Some(p) => {
-                let trimmed_prefix = p.trim_matches('/');
-                if trimmed_prefix.is_empty() {
-                    if trimmed_path.is_empty() {
-                        "/".to_string()
-                    } else {
-                        format!("/{}", trimmed_path)
-                    }
-                } else if trimmed_path.is_empty() {
-                    format!("/{}", trimmed_prefix)
-                } else {
-                    format!("/{}/{}", trimmed_prefix, trimmed_path)
-                }
-            }
-            None => {
-                if trimmed_path.is_empty() {
-                    "/".to_string()
-                } else {
-                    format!("/{}", trimmed_path)
-                }
-            }
-        };
-
-        // Remove trailing slashes from all routes during registration
-        let final_path = if final_path != "/" {
-            final_path.trim_end_matches('/').to_string()
-        } else {
-            final_path
-        };
-
-        // Build the route's middleware pipeline (global + group/route-specific, minus excluded)
-        let middleware = self
-            .router
-            .compile_route_middlewares(&self.middleware, &self.excluded_middleware);
+        // Build the route's middleware pipeline (global + ordered group/route operations)
+        let middleware = self.router.compile_route_middlewares(&self.middleware_ops);
 
         let route = Route::with_details(
             Arc::clone(handler),
-            middleware,
+            &middleware,
             self.name.clone(),
             self.domain.clone(),
             self.wheres.clone(),
@@ -396,96 +329,6 @@ impl<'a> PendingRouteRegistrar<'a> {
 }
 
 impl<'a> RouteRegistrar for PendingRouteRegistrar<'a> {
-    fn get<F, Fut, R>(&mut self, path: &str, handler: F) -> PendingRouteRegistrar<'_>
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R> + Send + 'static,
-        R: Responsable,
-    {
-        self.inherit_from().get(path, handler)
-    }
-
-    fn post<F, Fut, R>(&mut self, path: &str, handler: F) -> PendingRouteRegistrar<'_>
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R> + Send + 'static,
-        R: Responsable,
-    {
-        self.inherit_from().post(path, handler)
-    }
-
-    fn put<F, Fut, R>(&mut self, path: &str, handler: F) -> PendingRouteRegistrar<'_>
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R> + Send + 'static,
-        R: Responsable,
-    {
-        self.inherit_from().put(path, handler)
-    }
-
-    fn patch<F, Fut, R>(&mut self, path: &str, handler: F) -> PendingRouteRegistrar<'_>
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R> + Send + 'static,
-        R: Responsable,
-    {
-        self.inherit_from().patch(path, handler)
-    }
-
-    fn delete<F, Fut, R>(&mut self, path: &str, handler: F) -> PendingRouteRegistrar<'_>
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R> + Send + 'static,
-        R: Responsable,
-    {
-        self.inherit_from().delete(path, handler)
-    }
-
-    fn head<F, Fut, R>(&mut self, path: &str, handler: F) -> PendingRouteRegistrar<'_>
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R> + Send + 'static,
-        R: Responsable,
-    {
-        self.inherit_from().head(path, handler)
-    }
-
-    fn options<F, Fut, R>(&mut self, path: &str, handler: F) -> PendingRouteRegistrar<'_>
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R> + Send + 'static,
-        R: Responsable,
-    {
-        self.inherit_from().options(path, handler)
-    }
-
-    fn trace<F, Fut, R>(&mut self, path: &str, handler: F) -> PendingRouteRegistrar<'_>
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R> + Send + 'static,
-        R: Responsable,
-    {
-        self.inherit_from().trace(path, handler)
-    }
-
-    fn connect<F, Fut, R>(&mut self, path: &str, handler: F) -> PendingRouteRegistrar<'_>
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R> + Send + 'static,
-        R: Responsable,
-    {
-        self.inherit_from().connect(path, handler)
-    }
-
-    fn any<F, Fut, R>(&mut self, path: &str, handler: F) -> PendingRouteRegistrar<'_>
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = R> + Send + 'static,
-        R: Responsable,
-    {
-        self.inherit_from().any(path, handler)
-    }
-
     fn r#match<F, Fut, R>(
         &mut self,
         methods: &[Method],
@@ -532,8 +375,7 @@ impl<'a> RouteRegistrar for PendingRouteRegistrar<'a> {
             self.prefix.clone(),
             self.name.clone(),
             self.domain.clone(),
-            self.middleware.clone(),
-            self.excluded_middleware.clone(),
+            self.middleware_ops.clone(),
             self.wheres.clone(),
         )
     }

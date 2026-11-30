@@ -1,13 +1,143 @@
 use crate::constants::MAX_ROUTE_PARAMS;
-use crate::http::{BoxFuture, Method, Request, Response};
+use crate::contracts::support::Responsable;
+pub use crate::http::HandlerFn;
+use crate::http::{Method, Request};
 use crate::routing::pipeline::Pipeline;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
 use std::mem::MaybeUninit;
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub type HandlerFn = Arc<dyn Fn(Request) -> BoxFuture<'static, Response> + Send + Sync + 'static>;
+/// Internal sentinel path key for asterisk-form `*` routes, keeping `*` distinct from `/*`.
+pub(crate) const ASTERISK_PATH_KEY: &str = "\0*";
+
+/// Wrap an async route handler returning any [`Responsable`] into a boxed [`HandlerFn`].
+pub(crate) fn wrap_handler<F, Fut, R>(handler: F) -> HandlerFn
+where
+    F: Fn(Request) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = R> + Send + 'static,
+    R: Responsable,
+{
+    Arc::new(move |req| {
+        let fut = handler(req);
+        Box::pin(async move { fut.await.to_response() })
+    })
+}
+
+/// Join optional route `prefix`, primary `path`, and optional `suffix` into a normalized
+/// registration path without redundant trailing slashes.
+///
+/// Preserves bare asterisk-form `"*"` when neither prefix nor suffix is present.
+pub(crate) fn join_route_path(prefix: Option<&str>, path: &str, suffix: Option<&str>) -> String {
+    let trimmed_prefix = prefix
+        .map(|p| p.trim_matches('/'))
+        .filter(|p| !p.is_empty());
+    let trimmed_suffix = suffix
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty());
+
+    if trimmed_prefix.is_none() && trimmed_suffix.is_none() && path == "*" {
+        return "*".to_string();
+    }
+
+    let trimmed_path = path.trim_matches('/');
+    let mut out = String::new();
+    for part in [
+        trimmed_prefix,
+        (!trimmed_path.is_empty()).then_some(trimmed_path),
+        trimmed_suffix,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        out.push('/');
+        out.push_str(part);
+    }
+
+    if out.is_empty() { "/".to_string() } else { out }
+}
+
+/// Normalize an incoming request path for lookup without collapsing multiple slashes.
+///
+/// - `"*"` maps to [`ASTERISK_PATH_KEY`], keeping it distinct from `"/*"`.
+/// - `""` and `"/"` map to `""` (root).
+/// - At most one leading `/` and at most one trailing `/` are stripped; `"//"`, `"///"`,
+///   `"//ping"`, and `"/ping//"` return `None` (404).
+#[inline]
+pub(crate) fn normalize_dispatch_path(raw: &str) -> Option<&str> {
+    if raw == "*" {
+        return Some(ASTERISK_PATH_KEY);
+    }
+    if raw.is_empty() || raw == "/" {
+        return Some("");
+    }
+    if raw.starts_with("//") || raw.ends_with("//") {
+        return None;
+    }
+    let s = raw.strip_prefix('/').unwrap_or(raw);
+    let s = s.strip_suffix('/').unwrap_or(s);
+    Some(s)
+}
+
+/// Validate and ASCII-lowercase a route domain constraint.
+///
+/// Enforces normal DNS domain or subdomain syntax (RFC 1035/1123):
+/// - Total length `1..=253` ASCII bytes, no scheme/port/path/whitespace.
+/// - At least two dot-separated labels (e.g., `example.com`, `api.example.com`).
+/// - Each label is `1..=63` ASCII `[a-zA-Z0-9-]` bytes, not starting or ending with `-`.
+/// - The final TLD label has length `>= 2` and contains at least one ASCII letter
+///   (rejecting raw IPv4 literals like `127.0.0.1`).
+///
+/// Panics at registration time if `domain` is invalid.
+pub(crate) fn validate_and_normalize_domain(domain: &str) -> Box<str> {
+    assert!(
+        !domain.is_empty() && domain.len() <= 253,
+        "Invalid route domain `{domain}`: must be a normal domain or subdomain (1..=253 ASCII characters)"
+    );
+
+    let mut label_count = 0usize;
+    let mut last_label = "";
+
+    for label in domain.split('.') {
+        assert!(
+            !label.is_empty() && label.len() <= 63,
+            "Invalid route domain `{domain}`: each dot-separated label must be 1..=63 characters"
+        );
+        let bytes = label.as_bytes();
+        assert!(
+            bytes[0] != b'-' && bytes[bytes.len() - 1] != b'-',
+            "Invalid route domain `{domain}`: labels cannot start or end with `-`"
+        );
+        assert!(
+            bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-'),
+            "Invalid route domain `{domain}`: labels may only contain ASCII letters, digits, and `-`"
+        );
+        label_count += 1;
+        last_label = label;
+    }
+
+    assert!(
+        label_count >= 2
+            && last_label.len() >= 2
+            && last_label.bytes().any(|b| b.is_ascii_alphabetic()),
+        "Invalid route domain `{domain}`: must be a normal domain or subdomain with a valid TLD (e.g., `example.com` or `api.example.com`)"
+    );
+
+    domain.to_ascii_lowercase().into_boxed_str()
+}
+
+/// Check whether `name` is a valid route parameter identifier (non-empty ASCII `[a-zA-Z0-9_-]+`).
+#[inline]
+pub(crate) fn is_valid_param_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 // TODO: Optimize route params storage method
 /// Fixed-capacity, inline route parameter storage to avoid heap HashMap allocations per match.
@@ -208,49 +338,32 @@ impl Hasher for FxHasher {
 
 pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
-/// Represents a registered route definition including its handler, middleware pipeline,
-/// pre-composed execution chain, and metadata (name, domain, parameter constraints).
+/// Represents a registered route definition including its pre-composed execution chain
+/// and metadata (name, domain, parameter constraints).
 #[derive(Clone)]
 pub struct Route {
-    pub(crate) handler: HandlerFn,
-    /// Pre-built middleware pipeline (global + group + route middlewares) stored on the route.
-    pub(crate) middleware: Pipeline,
     /// Pre-composed middleware + handler chain built once at registration.
     pub(crate) chain: HandlerFn,
     pub(crate) name: Option<String>,
-    pub(crate) domain: Option<String>,
+    pub(crate) domain: Option<Box<str>>,
     pub(crate) wheres: HashMap<String, String>,
 }
 
 impl Route {
-    pub fn new(handler: HandlerFn, middleware: Pipeline) -> Self {
-        Self::with_details(handler, middleware, None, None, HashMap::new())
-    }
-
     pub(crate) fn with_details(
         handler: HandlerFn,
-        middleware: Pipeline,
+        middleware: &Pipeline,
         name: Option<String>,
-        domain: Option<String>,
+        domain: Option<Box<str>>,
         wheres: HashMap<String, String>,
     ) -> Self {
-        let chain = middleware.compose(Arc::clone(&handler));
+        let chain = middleware.compose(handler);
         Self {
-            handler,
-            middleware,
             chain,
             name,
             domain,
             wheres,
         }
-    }
-
-    pub fn handler(&self) -> &HandlerFn {
-        &self.handler
-    }
-
-    pub fn middleware(&self) -> &Pipeline {
-        &self.middleware
     }
 
     pub fn name(&self) -> Option<&str> {
@@ -318,22 +431,35 @@ impl Constraint {
     }
 }
 
-const STANDARD_METHOD_NAMES: [&str; Method::COUNT] = [
-    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT",
-];
+/// Format a `MethodSlots` allowed-method bitmask into a canonical HTTP `Allow` header value.
+pub(crate) fn format_allow_header(mask: u16) -> String {
+    let mut out = String::new();
+    for method in Method::ALL {
+        if (mask & (1u16 << (method as u8))) != 0 {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(method.as_str());
+        }
+    }
+    out
+}
 
 /// Compact inline storage for routes keyed by HTTP method at a terminal path or segment.
 ///
-/// Indexed directly by the `#[repr(u8)]` [`Method`] discriminant.
+/// Indexed directly by the `#[repr(u8)]` [`Method`] discriminant, with a pre-computed
+/// `u16` bitmask for single-pass `405 Method Not Allowed` `Allow` header generation.
 #[derive(Clone, Default)]
 pub struct MethodSlots {
     standard: [Option<Arc<Route>>; Method::COUNT],
+    allowed_mask: u16,
 }
 
 impl MethodSlots {
     #[inline]
     pub fn insert(&mut self, method: Method, route: Arc<Route>) {
         self.standard[method as usize] = Some(route);
+        self.allowed_mask |= 1u16 << (method as u8);
     }
 
     #[inline]
@@ -341,16 +467,9 @@ impl MethodSlots {
         self.standard[*method as usize].as_deref()
     }
 
-    /// Collect all HTTP method names registered at this node into `out` without duplicates.
-    pub fn collect_allowed_methods<'a>(&'a self, out: &mut Vec<&'a str>) {
-        for (idx, slot) in self.standard.iter().enumerate() {
-            if slot.is_some() {
-                let name = STANDARD_METHOD_NAMES[idx];
-                if !out.contains(&name) {
-                    out.push(name);
-                }
-            }
-        }
+    #[inline]
+    pub fn allowed_mask(&self) -> u16 {
+        self.allowed_mask
     }
 }
 
@@ -376,6 +495,11 @@ impl<'p> ParamBuf<'p> {
     }
 
     #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
     fn push(&mut self, name: &'static str, value: &'p str) {
         if self.len < MAX_ROUTE_PARAMS {
             self.entries[self.len].write((name, value));
@@ -384,16 +508,15 @@ impl<'p> ParamBuf<'p> {
     }
 
     #[inline]
-    fn pop(&mut self) {
-        if self.len > 0 {
-            self.len -= 1;
-        }
+    fn truncate(&mut self, len: usize) {
+        debug_assert!(len <= self.len);
+        self.len = len;
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[(&'static str, &'p str)] {
         // SAFETY: `entries[..self.len]` are always initialized via `push` before `len` is
-        // incremented, and `(&'static str, &'p str)` is `Copy` without drop glue when `pop` runs.
+        // incremented, and `(&'static str, &'p str)` is `Copy` without drop glue when `truncate` runs.
         unsafe { std::slice::from_raw_parts(self.entries.as_ptr().cast(), self.len) }
     }
 }
@@ -409,28 +532,23 @@ pub struct Param {
     pub segment: Segment,
 }
 
-impl Param {
-    pub fn new(name: impl AsRef<str>) -> Self {
-        Self {
-            name: intern_param_name(name.as_ref()),
-            constraint: None,
-            segment: Segment::default(),
-        }
-    }
-
-    pub fn with_constraint(mut self, pattern: impl AsRef<str>) -> Self {
-        self.constraint = Some(Constraint::compile(pattern.as_ref()));
-        self
-    }
-}
-
+/// Parse a route segment as `{param}`, panicking fail-fast on malformed brace syntax
+/// such as `{}`, `{{id}}`, `{a}-{b}`, `prefix{id}`, or `{ id }`.
 #[inline]
 pub(crate) fn parse_param_name(segment: &str) -> Option<&str> {
-    if segment.len() > 2 && segment.starts_with('{') && segment.ends_with('}') {
-        Some(&segment[1..segment.len() - 1])
-    } else {
-        None
+    if !segment.contains('{') && !segment.contains('}') {
+        return None;
     }
+    let inner = segment
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .filter(|name| is_valid_param_name(name))
+        .unwrap_or_else(|| {
+            panic!(
+                "Invalid route parameter segment `{segment}`: parameters must be `{{name}}` with ASCII alphanumeric, `_`, or `-` characters"
+            )
+        });
+    Some(inner)
 }
 
 /// A node in the segment-based routing trie.
@@ -449,13 +567,6 @@ pub struct Segment {
 impl Segment {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Insert a route into the segment trie under the given path segments.
-    ///
-    /// Panics if the route defines more than [`MAX_ROUTE_PARAMS`] parameters.
-    pub fn insert(&mut self, method: Method, segments: &[&str], route: Route) {
-        self.insert_arc(method, segments, Arc::new(route));
     }
 
     pub(crate) fn insert_arc(&mut self, method: Method, segments: &[&str], route: Arc<Route>) {
@@ -521,18 +632,24 @@ impl Segment {
         }
     }
 
-    /// Look up a route matching the given HTTP method and slash-trimmed URI path.
+    /// Look up a route matching the given HTTP method and normalized URI path in a single pass.
     ///
-    /// Expects `path` with leading and trailing `/` already stripped (`""` for root `/`).
-    /// Supports backtracking when exploring static vs parameterized children.
+    /// Expects `path` with leading/trailing `/` already normalized. Whenever a matching path node
+    /// exists for another HTTP method, its allowed-method bitmask is ORed into `allowed_mask`
+    /// so `405 Method Not Allowed` needs no second trie walk.
     pub fn lookup<'r, 'p>(
         &'r self,
         method: &Method,
         path: &'p str,
         params: &mut ParamBuf<'p>,
+        allowed_mask: &mut u16,
     ) -> Option<&'r Route> {
         if path.is_empty() {
-            return self.routes.get(method);
+            if let Some(route) = self.routes.get(method) {
+                return Some(route);
+            }
+            *allowed_mask |= self.routes.allowed_mask();
+            return None;
         }
 
         let (segment, remaining) = path.split_once('/').unwrap_or((path, ""));
@@ -542,12 +659,12 @@ impl Segment {
 
         // 1. Static match first (highest precedence)
         if let Some(child) = self.static_children.get(segment)
-            && let Some(route) = child.lookup(method, remaining, params)
+            && let Some(route) = child.lookup(method, remaining, params, allowed_mask)
         {
             return Some(route);
         }
 
-        // 2. Parameter match (in order of priority, with backtracking)
+        // 2. Parameter match (in order of priority, with length-preserving backtracking)
         for param in &self.param_children {
             if let Some(ref constraint) = param.constraint
                 && !constraint.matches(segment)
@@ -555,39 +672,17 @@ impl Segment {
                 continue;
             }
 
+            let saved = params.len();
             params.push(param.name, segment);
-            if let Some(route) = param.segment.lookup(method, remaining, params) {
+            if let Some(route) = param
+                .segment
+                .lookup(method, remaining, params, allowed_mask)
+            {
                 return Some(route);
             }
-            params.pop();
+            params.truncate(saved);
         }
 
         None
-    }
-
-    /// Collect all HTTP methods registered on any route matching slash-trimmed `path`.
-    pub fn collect_allowed_methods<'r>(&'r self, path: &str, out: &mut Vec<&'r str>) {
-        if path.is_empty() {
-            self.routes.collect_allowed_methods(out);
-            return;
-        }
-
-        let (segment, remaining) = path.split_once('/').unwrap_or((path, ""));
-        if segment.is_empty() {
-            return;
-        }
-
-        if let Some(child) = self.static_children.get(segment) {
-            child.collect_allowed_methods(remaining, out);
-        }
-
-        for param in &self.param_children {
-            if let Some(ref constraint) = param.constraint
-                && !constraint.matches(segment)
-            {
-                continue;
-            }
-            param.segment.collect_allowed_methods(remaining, out);
-        }
     }
 }

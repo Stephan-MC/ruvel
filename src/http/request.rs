@@ -33,7 +33,8 @@ impl Request {
     }
 
     /// Capture one complete HTTP/1.x request from the leading bytes of `buf`
-    /// enforcing [`crate::constants::REQUEST_HEADER_SIZE`] and
+    /// enforcing [`crate::constants::REQUEST_LINE_SIZE`],
+    /// [`crate::constants::REQUEST_HEADER_SIZE`], and
     /// [`crate::constants::MAX_REQUEST_BODY_SIZE`].
     pub fn capture(buf: &[u8]) -> Result<ParseStatus<Self>, Status> {
         let mut head = h1::Head::new();
@@ -68,47 +69,42 @@ impl Request {
     /// `http::Request` enforces UTF-8 when materializing string headers (rejecting non-UTF-8 with
     /// `400 Bad Request`).
     fn from_h1_head_only(raw: &h1::Request<'_>) -> Result<Self, Status> {
-        let path_bytes = raw.path();
-        let path = if path_bytes == b"/" {
+        let path_str = raw.path_str();
+        let path = if path_str == "/" {
             Cow::Borrowed("/")
         } else {
-            let s = std::str::from_utf8(path_bytes).map_err(|_| Status::BadRequest)?;
-            Cow::Owned(s.to_owned())
+            Cow::Owned(path_str.to_owned())
         };
 
-        let query_bytes = raw.query();
-        let query = if query_bytes.is_empty() {
+        let query_str = raw.query_str();
+        let query = if query_str.is_empty() {
             Cow::Borrowed("")
         } else {
-            let s = std::str::from_utf8(query_bytes).map_err(|_| Status::BadRequest)?;
-            Cow::Owned(s.to_owned())
+            Cow::Owned(query_str.to_owned())
         };
 
         let mut headers = Headers::with_capacity(raw.header_count());
-        let mut seen_singletons: u16 = 0;
-        let mut saw_unknown_singleton = false;
+        let mut seen_singletons: u32 = 0;
         for (name_bytes, value_bytes) in raw.headers() {
-            let (name, kind) = intern_header_name(name_bytes)?;
+            let (name, kind) = intern_header_name(name_bytes);
             let value = intern_common_header_value(value_bytes)?;
-            match kind {
-                HeaderKind::Multi => headers.push_direct(name, value),
-                HeaderKind::Single(bit) => {
-                    if !saw_unknown_singleton && (seen_singletons & bit) == 0 {
-                        seen_singletons |= bit;
-                        headers.push_direct(name, value);
-                    } else {
-                        headers.insert(name, value);
-                    }
-                }
-                HeaderKind::Unknown => {
-                    if Headers::is_single_value(&name) {
-                        saw_unknown_singleton = true;
-                        headers.insert(name, value);
-                    } else {
-                        headers.push_direct(name, value);
-                    }
-                }
+            let bit = match kind {
+                HeaderKind::Multi => 0,
+                HeaderKind::Single(bit) => bit,
+                HeaderKind::Unknown => Headers::singleton_bit(&name),
+            };
+            if bit == 0 {
+                headers.push_direct(name, value);
+            } else if (seen_singletons & bit) == 0 {
+                seen_singletons |= bit;
+                headers.push_direct(name, value);
+            } else {
+                headers.insert(name, value);
             }
+        }
+        // RFC 9112 §3.2.2: authority from an `absolute-form` target takes precedence over `Host`.
+        if let Some(authority) = raw.authority_str() {
+            headers.set("Host", authority.to_owned());
         }
 
         Ok(Self {
@@ -149,10 +145,7 @@ impl Request {
         {
             let media_type = content_type_media_type(content_type);
             if is_json_media_type(media_type) {
-                if let Ok(serde_json::Value::Object(mut map)) =
-                    serde_json::from_slice::<serde_json::Value>(&self.body)
-                    && let Some(val) = map.remove(key)
-                {
+                if let Some(val) = lookup_json_object_key(&self.body, key) {
                     return Some(val);
                 }
             } else if media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
@@ -302,166 +295,80 @@ impl Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeaderKind {
     Multi,
-    Single(u16),
+    Single(u32),
     Unknown,
 }
 
-const SINGLE_HOST: u16 = 1 << 0;
-const SINGLE_DATE: u16 = 1 << 1;
-const SINGLE_FROM: u16 = 1 << 2;
-const SINGLE_RANGE: u16 = 1 << 3;
-const SINGLE_ORIGIN: u16 = 1 << 4;
-const SINGLE_REFERER: u16 = 1 << 5;
-const SINGLE_IF_RANGE: u16 = 1 << 6;
-const SINGLE_USER_AGENT: u16 = 1 << 7;
-const SINGLE_CONTENT_TYPE: u16 = 1 << 8;
-const SINGLE_MAX_FORWARDS: u16 = 1 << 9;
-const SINGLE_AUTHORIZATION: u16 = 1 << 10;
-const SINGLE_CONTENT_LENGTH: u16 = 1 << 11;
-const SINGLE_IF_MODIFIED_SINCE: u16 = 1 << 12;
-const SINGLE_IF_UNMODIFIED_SINCE: u16 = 1 << 13;
-
 /// Intern common exact-cased HTTP request header names directly from wire bytes without
-/// UTF-8 re-scanning or allocation, returning pre-classified singleton metadata so
-/// `from_h1_head_only` avoids redundant linear duplicate scans on common headers.
+/// UTF-8 re-scanning or allocation, reusing the canonical singleton bitmasks from [`super::headers`].
 #[inline]
-fn intern_header_name(name: &[u8]) -> Result<(Cow<'static, str>, HeaderKind), Status> {
-    Ok(match name {
-        b"TE" => (Cow::Borrowed("TE"), HeaderKind::Multi),
-        b"te" => (Cow::Borrowed("te"), HeaderKind::Multi),
-        b"Host" => (Cow::Borrowed("Host"), HeaderKind::Single(SINGLE_HOST)),
-        b"host" => (Cow::Borrowed("host"), HeaderKind::Single(SINGLE_HOST)),
-        b"Date" => (Cow::Borrowed("Date"), HeaderKind::Single(SINGLE_DATE)),
-        b"date" => (Cow::Borrowed("date"), HeaderKind::Single(SINGLE_DATE)),
-        b"From" => (Cow::Borrowed("From"), HeaderKind::Single(SINGLE_FROM)),
-        b"from" => (Cow::Borrowed("from"), HeaderKind::Single(SINGLE_FROM)),
-        b"Range" => (Cow::Borrowed("Range"), HeaderKind::Single(SINGLE_RANGE)),
-        b"range" => (Cow::Borrowed("range"), HeaderKind::Single(SINGLE_RANGE)),
-        b"Accept" => (Cow::Borrowed("Accept"), HeaderKind::Multi),
-        b"accept" => (Cow::Borrowed("accept"), HeaderKind::Multi),
-        b"Cookie" => (Cow::Borrowed("Cookie"), HeaderKind::Multi),
-        b"cookie" => (Cow::Borrowed("cookie"), HeaderKind::Multi),
-        b"Origin" => (Cow::Borrowed("Origin"), HeaderKind::Single(SINGLE_ORIGIN)),
-        b"origin" => (Cow::Borrowed("origin"), HeaderKind::Single(SINGLE_ORIGIN)),
-        b"Expect" => (Cow::Borrowed("Expect"), HeaderKind::Multi),
-        b"expect" => (Cow::Borrowed("expect"), HeaderKind::Multi),
-        b"Pragma" => (Cow::Borrowed("Pragma"), HeaderKind::Multi),
-        b"pragma" => (Cow::Borrowed("pragma"), HeaderKind::Multi),
-        b"Referer" => (Cow::Borrowed("Referer"), HeaderKind::Single(SINGLE_REFERER)),
-        b"referer" => (Cow::Borrowed("referer"), HeaderKind::Single(SINGLE_REFERER)),
-        b"Upgrade" => (Cow::Borrowed("Upgrade"), HeaderKind::Multi),
-        b"upgrade" => (Cow::Borrowed("upgrade"), HeaderKind::Multi),
-        b"If-Match" => (Cow::Borrowed("If-Match"), HeaderKind::Multi),
-        b"if-match" => (Cow::Borrowed("if-match"), HeaderKind::Multi),
-        b"If-Range" => (
-            Cow::Borrowed("If-Range"),
-            HeaderKind::Single(SINGLE_IF_RANGE),
-        ),
-        b"if-range" => (
-            Cow::Borrowed("if-range"),
-            HeaderKind::Single(SINGLE_IF_RANGE),
-        ),
-        b"X-Real-IP" => (Cow::Borrowed("X-Real-IP"), HeaderKind::Multi),
-        b"x-real-ip" => (Cow::Borrowed("x-real-ip"), HeaderKind::Multi),
-        b"Forwarded" => (Cow::Borrowed("Forwarded"), HeaderKind::Multi),
-        b"forwarded" => (Cow::Borrowed("forwarded"), HeaderKind::Multi),
-        b"User-Agent" => (
-            Cow::Borrowed("User-Agent"),
-            HeaderKind::Single(SINGLE_USER_AGENT),
-        ),
-        b"user-agent" => (
-            Cow::Borrowed("user-agent"),
-            HeaderKind::Single(SINGLE_USER_AGENT),
-        ),
-        b"Connection" => (Cow::Borrowed("Connection"), HeaderKind::Multi),
-        b"connection" => (Cow::Borrowed("connection"), HeaderKind::Multi),
-        b"Keep-Alive" => (Cow::Borrowed("Keep-Alive"), HeaderKind::Multi),
-        b"keep-alive" => (Cow::Borrowed("keep-alive"), HeaderKind::Multi),
-        b"Content-Type" => (
-            Cow::Borrowed("Content-Type"),
-            HeaderKind::Single(SINGLE_CONTENT_TYPE),
-        ),
-        b"content-type" => (
-            Cow::Borrowed("content-type"),
-            HeaderKind::Single(SINGLE_CONTENT_TYPE),
-        ),
-        b"X-Request-Id" => (Cow::Borrowed("X-Request-Id"), HeaderKind::Multi),
-        b"x-request-id" => (Cow::Borrowed("x-request-id"), HeaderKind::Multi),
-        b"Max-Forwards" => (
-            Cow::Borrowed("Max-Forwards"),
-            HeaderKind::Single(SINGLE_MAX_FORWARDS),
-        ),
-        b"max-forwards" => (
-            Cow::Borrowed("max-forwards"),
-            HeaderKind::Single(SINGLE_MAX_FORWARDS),
-        ),
-        b"Authorization" => (
-            Cow::Borrowed("Authorization"),
-            HeaderKind::Single(SINGLE_AUTHORIZATION),
-        ),
-        b"authorization" => (
-            Cow::Borrowed("authorization"),
-            HeaderKind::Single(SINGLE_AUTHORIZATION),
-        ),
-        b"Cache-Control" => (Cow::Borrowed("Cache-Control"), HeaderKind::Multi),
-        b"cache-control" => (Cow::Borrowed("cache-control"), HeaderKind::Multi),
-        b"If-None-Match" => (Cow::Borrowed("If-None-Match"), HeaderKind::Multi),
-        b"if-none-match" => (Cow::Borrowed("if-none-match"), HeaderKind::Multi),
-        b"Content-Length" => (
-            Cow::Borrowed("Content-Length"),
-            HeaderKind::Single(SINGLE_CONTENT_LENGTH),
-        ),
-        b"content-length" => (
-            Cow::Borrowed("content-length"),
-            HeaderKind::Single(SINGLE_CONTENT_LENGTH),
-        ),
-        b"Sec-Fetch-Mode" => (Cow::Borrowed("Sec-Fetch-Mode"), HeaderKind::Multi),
-        b"sec-fetch-mode" => (Cow::Borrowed("sec-fetch-mode"), HeaderKind::Multi),
-        b"Sec-Fetch-Site" => (Cow::Borrowed("Sec-Fetch-Site"), HeaderKind::Multi),
-        b"sec-fetch-site" => (Cow::Borrowed("sec-fetch-site"), HeaderKind::Multi),
-        b"Sec-Fetch-Dest" => (Cow::Borrowed("Sec-Fetch-Dest"), HeaderKind::Multi),
-        b"sec-fetch-dest" => (Cow::Borrowed("sec-fetch-dest"), HeaderKind::Multi),
-        b"Sec-Fetch-User" => (Cow::Borrowed("Sec-Fetch-User"), HeaderKind::Multi),
-        b"sec-fetch-user" => (Cow::Borrowed("sec-fetch-user"), HeaderKind::Multi),
-        b"Accept-Encoding" => (Cow::Borrowed("Accept-Encoding"), HeaderKind::Multi),
-        b"accept-encoding" => (Cow::Borrowed("accept-encoding"), HeaderKind::Multi),
-        b"Accept-Language" => (Cow::Borrowed("Accept-Language"), HeaderKind::Multi),
-        b"accept-language" => (Cow::Borrowed("accept-language"), HeaderKind::Multi),
-        b"X-Forwarded-For" => (Cow::Borrowed("X-Forwarded-For"), HeaderKind::Multi),
-        b"x-forwarded-for" => (Cow::Borrowed("x-forwarded-for"), HeaderKind::Multi),
-        b"X-Requested-With" => (Cow::Borrowed("X-Requested-With"), HeaderKind::Multi),
-        b"x-requested-with" => (Cow::Borrowed("x-requested-with"), HeaderKind::Multi),
-        b"X-Forwarded-Host" => (Cow::Borrowed("X-Forwarded-Host"), HeaderKind::Multi),
-        b"x-forwarded-host" => (Cow::Borrowed("x-forwarded-host"), HeaderKind::Multi),
-        b"Content-Encoding" => (Cow::Borrowed("Content-Encoding"), HeaderKind::Multi),
-        b"content-encoding" => (Cow::Borrowed("content-encoding"), HeaderKind::Multi),
-        b"Proxy-Connection" => (Cow::Borrowed("Proxy-Connection"), HeaderKind::Multi),
-        b"proxy-connection" => (Cow::Borrowed("proxy-connection"), HeaderKind::Multi),
-        b"If-Modified-Since" => (
-            Cow::Borrowed("If-Modified-Since"),
-            HeaderKind::Single(SINGLE_IF_MODIFIED_SINCE),
-        ),
-        b"if-modified-since" => (
-            Cow::Borrowed("if-modified-since"),
-            HeaderKind::Single(SINGLE_IF_MODIFIED_SINCE),
-        ),
-        b"Transfer-Encoding" => (Cow::Borrowed("Transfer-Encoding"), HeaderKind::Multi),
-        b"transfer-encoding" => (Cow::Borrowed("transfer-encoding"), HeaderKind::Multi),
-        b"X-Forwarded-Proto" => (Cow::Borrowed("X-Forwarded-Proto"), HeaderKind::Multi),
-        b"x-forwarded-proto" => (Cow::Borrowed("x-forwarded-proto"), HeaderKind::Multi),
-        b"If-Unmodified-Since" => (
-            Cow::Borrowed("If-Unmodified-Since"),
-            HeaderKind::Single(SINGLE_IF_UNMODIFIED_SINCE),
-        ),
-        b"if-unmodified-since" => (
-            Cow::Borrowed("if-unmodified-since"),
-            HeaderKind::Single(SINGLE_IF_UNMODIFIED_SINCE),
-        ),
-        _ => {
-            let name_str = std::str::from_utf8(name).map_err(|_| Status::BadRequest)?;
-            (Cow::Owned(name_str.to_owned()), HeaderKind::Unknown)
-        }
-    })
+fn intern_header_name(name: &[u8]) -> (Cow<'static, str>, HeaderKind) {
+    use super::headers::{
+        SINGLE_AUTHORIZATION, SINGLE_CONTENT_LENGTH, SINGLE_CONTENT_TYPE, SINGLE_DATE, SINGLE_FROM,
+        SINGLE_HOST, SINGLE_IF_MODIFIED_SINCE, SINGLE_IF_RANGE, SINGLE_IF_UNMODIFIED_SINCE,
+        SINGLE_MAX_FORWARDS, SINGLE_ORIGIN, SINGLE_RANGE, SINGLE_REFERER, SINGLE_USER_AGENT,
+    };
+
+    debug_assert!(name.is_ascii());
+    // SAFETY: `h1::head` validates every wire header name byte against ASCII `TOKEN_MAP`.
+    let name_str = unsafe { std::str::from_utf8_unchecked(name) };
+
+    macro_rules! match_headers {
+        ($input:expr, $( ($title:literal, $lower:literal) => $kind:expr ),* $(,)?) => {
+            match $input {
+                $(
+                    $title => (Cow::Borrowed($title), $kind),
+                    $lower => (Cow::Borrowed($lower), $kind),
+                )*
+                other => (Cow::Owned(other.to_owned()), HeaderKind::Unknown),
+            }
+        };
+    }
+
+    match_headers!(
+        name_str,
+        ("TE", "te") => HeaderKind::Multi,
+        ("Host", "host") => HeaderKind::Single(SINGLE_HOST),
+        ("Date", "date") => HeaderKind::Single(SINGLE_DATE),
+        ("From", "from") => HeaderKind::Single(SINGLE_FROM),
+        ("Range", "range") => HeaderKind::Single(SINGLE_RANGE),
+        ("Accept", "accept") => HeaderKind::Multi,
+        ("Cookie", "cookie") => HeaderKind::Multi,
+        ("Origin", "origin") => HeaderKind::Single(SINGLE_ORIGIN),
+        ("Expect", "expect") => HeaderKind::Multi,
+        ("Pragma", "pragma") => HeaderKind::Multi,
+        ("Referer", "referer") => HeaderKind::Single(SINGLE_REFERER),
+        ("Upgrade", "upgrade") => HeaderKind::Multi,
+        ("If-Match", "if-match") => HeaderKind::Multi,
+        ("If-Range", "if-range") => HeaderKind::Single(SINGLE_IF_RANGE),
+        ("X-Real-IP", "x-real-ip") => HeaderKind::Multi,
+        ("Forwarded", "forwarded") => HeaderKind::Multi,
+        ("User-Agent", "user-agent") => HeaderKind::Single(SINGLE_USER_AGENT),
+        ("Connection", "connection") => HeaderKind::Multi,
+        ("Keep-Alive", "keep-alive") => HeaderKind::Multi,
+        ("Content-Type", "content-type") => HeaderKind::Single(SINGLE_CONTENT_TYPE),
+        ("X-Request-Id", "x-request-id") => HeaderKind::Multi,
+        ("Max-Forwards", "max-forwards") => HeaderKind::Single(SINGLE_MAX_FORWARDS),
+        ("Authorization", "authorization") => HeaderKind::Single(SINGLE_AUTHORIZATION),
+        ("Cache-Control", "cache-control") => HeaderKind::Multi,
+        ("If-None-Match", "if-none-match") => HeaderKind::Multi,
+        ("Content-Length", "content-length") => HeaderKind::Single(SINGLE_CONTENT_LENGTH),
+        ("Sec-Fetch-Mode", "sec-fetch-mode") => HeaderKind::Multi,
+        ("Sec-Fetch-Site", "sec-fetch-site") => HeaderKind::Multi,
+        ("Sec-Fetch-Dest", "sec-fetch-dest") => HeaderKind::Multi,
+        ("Sec-Fetch-User", "sec-fetch-user") => HeaderKind::Multi,
+        ("Accept-Encoding", "accept-encoding") => HeaderKind::Multi,
+        ("Accept-Language", "accept-language") => HeaderKind::Multi,
+        ("X-Forwarded-For", "x-forwarded-for") => HeaderKind::Multi,
+        ("X-Requested-With", "x-requested-with") => HeaderKind::Multi,
+        ("X-Forwarded-Host", "x-forwarded-host") => HeaderKind::Multi,
+        ("Content-Encoding", "content-encoding") => HeaderKind::Multi,
+        ("Proxy-Connection", "proxy-connection") => HeaderKind::Multi,
+        ("If-Modified-Since", "if-modified-since") => HeaderKind::Single(SINGLE_IF_MODIFIED_SINCE),
+        ("Transfer-Encoding", "transfer-encoding") => HeaderKind::Multi,
+        ("X-Forwarded-Proto", "x-forwarded-proto") => HeaderKind::Multi,
+        ("If-Unmodified-Since", "if-unmodified-since") => HeaderKind::Single(SINGLE_IF_UNMODIFIED_SINCE),
+    )
 }
 
 /// Intern a small set of exact, high-frequency immutable header values directly from wire bytes
@@ -499,10 +406,54 @@ fn is_json_media_type(media_type: &str) -> bool {
             && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"+json"))
 }
 
-fn lookup_form_urlencoded(raw: &str, key: &str) -> Option<String> {
-    let mut matched: Option<&str> = None;
+/// Stream-parse a JSON object body for a single `key` without allocating a DOM for other fields.
+fn lookup_json_object_key(body: &[u8], key: &str) -> Option<serde_json::Value> {
+    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 
-    for pair in raw.split('&') {
+    struct KeyLookup<'a>(&'a str);
+
+    impl<'de> DeserializeSeed<'de> for KeyLookup<'_> {
+        type Value = Option<serde_json::Value>;
+
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            struct ObjectVisitor<'a>(&'a str);
+
+            impl<'de> Visitor<'de> for ObjectVisitor<'_> {
+                type Value = Option<serde_json::Value>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut found = None;
+                    while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                        if k == self.0 {
+                            found = Some(map.next_value::<serde_json::Value>()?);
+                        } else {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(found)
+                }
+            }
+
+            deserializer.deserialize_map(ObjectVisitor(self.0))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let val = KeyLookup(key).deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    val
+}
+
+fn lookup_form_urlencoded(raw: &str, key: &str) -> Option<String> {
+    // Iterate from the back so last-write-wins short-circuits immediately on the first match.
+    for pair in raw.rsplit('&') {
         if pair.is_empty() {
             continue;
         }
@@ -518,11 +469,11 @@ fn lookup_form_urlencoded(raw: &str, key: &str) -> Option<String> {
         };
 
         if is_match {
-            matched = Some(raw_val);
+            return Some(percent_decode(raw_val));
         }
     }
 
-    matched.map(percent_decode)
+    None
 }
 
 #[inline]
@@ -618,12 +569,12 @@ mod tests {
             ("If-Unmodified-Since", "if-unmodified-since"),
         ];
 
-        let mut seen_bits = 0u16;
+        let mut seen_bits = 0u32;
         let mut singleton_count = 0usize;
 
         for (title, lower) in interned_names {
-            let (cow_t, kind_t) = intern_header_name(title.as_bytes()).unwrap();
-            let (cow_l, kind_l) = intern_header_name(lower.as_bytes()).unwrap();
+            let (cow_t, kind_t) = intern_header_name(title.as_bytes());
+            let (cow_l, kind_l) = intern_header_name(lower.as_bytes());
             assert!(
                 matches!(cow_t, Cow::Borrowed(_)),
                 "{title} must be borrowed"
@@ -635,12 +586,12 @@ mod tests {
             assert_eq!(kind_t, kind_l, "pair ({title}, {lower}) kind mismatch");
             assert_ne!(kind_t, HeaderKind::Unknown, "{title} must not be Unknown");
 
-            let is_single = Headers::is_single_value(title);
-            assert_eq!(is_single, Headers::is_single_value(lower));
+            let expected_bit = Headers::singleton_bit(title);
+            assert_eq!(expected_bit, Headers::singleton_bit(lower));
             match kind_t {
-                HeaderKind::Multi => assert!(!is_single, "{title} should be Single"),
+                HeaderKind::Multi => assert_eq!(expected_bit, 0, "{title} should be Single"),
                 HeaderKind::Single(bit) => {
-                    assert!(is_single, "{title} should be Multi");
+                    assert_eq!(bit, expected_bit, "{title} bit mismatch with headers.rs");
                     assert_eq!(bit.count_ones(), 1, "{title} bit {bit:#x} not single-bit");
                     assert_eq!(
                         seen_bits & bit,
@@ -655,10 +606,7 @@ mod tests {
         }
 
         assert_eq!(singleton_count, 14);
-        assert_eq!(
-            intern_header_name(b"X-Unlisted").unwrap().1,
-            HeaderKind::Unknown
-        );
+        assert_eq!(intern_header_name(b"X-Unlisted").1, HeaderKind::Unknown);
     }
 
     #[test]

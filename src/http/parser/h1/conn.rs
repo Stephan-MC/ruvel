@@ -1,9 +1,12 @@
 //! Growable per-connection HTTP/1.x framing driver (`Conn`)
 //! and zero-copy borrowed `Request<'a>` view.
 
+use std::future::poll_fn;
 use std::io::{self, Read};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::constants::{
     MAX_REQUEST_BODY_SIZE, REQUEST_BODY_SIZE, REQUEST_BUFFER_SIZE, REQUEST_HEADER_SIZE,
@@ -95,10 +98,16 @@ impl Conn {
         self.buf.len()
     }
 
-    /// Returns `true` if there are unconsumed bytes buffered in this connection.
-    #[inline]
-    pub fn has_buffered_bytes(&self) -> bool {
-        self.filled > self.pos
+    /// Returns the appropriate `Allow` header value for a parser-rejected `405 Method Not Allowed`:
+    /// `"OPTIONS"` for asterisk-form (`*`) targets, or the 8 supported server methods for `CONNECT`.
+    #[cold]
+    pub(crate) fn method_not_allowed_allow(&self) -> &'static str {
+        let data = &self.buf[self.pos..self.filled];
+        if data.starts_with(b"CONNECT ") && !data.starts_with(b"CONNECT * ") {
+            "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE"
+        } else {
+            "OPTIONS"
+        }
     }
 
     /// Atomically returns and clears whether an interim `100 Continue` response should be emitted
@@ -159,8 +168,9 @@ impl Conn {
     pub fn prepare_read(&mut self) {
         match self.phase {
             Phase::Head { line_len, .. } => {
-                if self.filled == self.buf.len() {
-                    // Out of room. If a consumed prefix exists, compacting is enough;
+                let tail = self.buf.len() - self.filled;
+                if tail == 0 || (self.pos > 0 && tail < 512) {
+                    // Compact when a consumed prefix leaves little tail room;
                     // otherwise climb toward the active stage cap (request line or headers).
                     let want = if self.pos > 0 {
                         self.buf.len()
@@ -177,29 +187,54 @@ impl Conn {
             }
             Phase::Body { head_len, need } => {
                 let unread = self.filled - self.pos;
-                let eager_body = head_len.saturating_add(REQUEST_BODY_SIZE);
-                // Exact allocation for ordinary bodies up to `REQUEST_BODY_SIZE`. For larger ones
-                // grow geometrically with the bytes that really arrived, so a lying Content-Length
-                // cannot force megabytes to be reserved up front.
-                let want = if need <= eager_body {
-                    need
-                } else {
-                    need.min(unread.saturating_mul(2).max(eager_body).max(unread + 1))
-                };
-                self.reserve(want);
+                let remaining = need.saturating_sub(unread);
+                let tail = self.buf.len() - self.filled;
+                let min_tail = (self.buf.len() / 4).clamp(256, 4096);
+                // Only compact/grow when tail room is insufficient for the remaining body or a
+                // healthy read chunk, doubling `buf.len()` instead of `unread * 2` so large
+                // uploads grow in O(log N) allocations instead of reallocating every packet.
+                if tail < remaining.min(min_tail) {
+                    let eager_body = head_len.saturating_add(REQUEST_BODY_SIZE);
+                    let want = if need <= eager_body {
+                        need
+                    } else if self.pos > 0
+                        && self.buf.len().saturating_sub(unread) >= remaining.min(min_tail)
+                    {
+                        self.buf.len()
+                    } else {
+                        need.min(
+                            self.buf
+                                .len()
+                                .saturating_mul(2)
+                                .max(eager_body)
+                                .max(unread + 1),
+                        )
+                    };
+                    self.reserve(want);
+                }
             }
             Phase::Chunked { head_len, .. } => {
                 let unread = self.filled - self.pos;
-                let eager_body = head_len.saturating_add(REQUEST_BODY_SIZE);
-                let cap = head_len
-                    .saturating_add(MAX_REQUEST_BODY_SIZE)
-                    .saturating_add(CHUNK_SLACK);
-                let want = unread
-                    .saturating_mul(2)
-                    .max(eager_body)
-                    .min(cap)
-                    .max(unread + 1);
-                self.reserve(want);
+                let tail = self.buf.len() - self.filled;
+                let min_tail = (self.buf.len() / 4).clamp(256, 4096);
+                if tail < min_tail {
+                    let eager_body = head_len.saturating_add(REQUEST_BODY_SIZE);
+                    let cap = head_len
+                        .saturating_add(MAX_REQUEST_BODY_SIZE)
+                        .saturating_add(CHUNK_SLACK);
+                    let want = if self.pos > 0 && self.buf.len().saturating_sub(unread) >= min_tail
+                    {
+                        self.buf.len()
+                    } else {
+                        self.buf
+                            .len()
+                            .saturating_mul(2)
+                            .max(eager_body)
+                            .min(cap)
+                            .max(unread + 1)
+                    };
+                    self.reserve(want);
+                }
             }
         }
     }
@@ -246,20 +281,40 @@ impl Conn {
         }
     }
 
+    /// Returns `true` when the connection is cleanly between requests with no partial
+    /// request bytes buffered.
+    #[inline]
+    pub fn is_idle(&self) -> bool {
+        matches!(self.phase, Phase::Head { .. }) && self.filled == self.pos
+    }
+
+    /// Polls `r` directly into the connection's spare receive buffer space.
+    #[inline]
+    pub fn poll_fill<R: AsyncRead + Unpin>(
+        &mut self,
+        r: &mut R,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<usize>> {
+        debug_assert!(self.filled < self.buf.len());
+        loop {
+            let mut buf = ReadBuf::new(&mut self.buf[self.filled..]);
+            match Pin::new(&mut *r).poll_read(cx, &mut buf) {
+                Poll::Ready(Ok(())) => {
+                    let n = buf.filled().len();
+                    self.filled += n;
+                    return Poll::Ready(Ok(n));
+                }
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
     /// Reads bytes asynchronously into the connection's spare buffer space.
     #[inline]
     pub async fn fill_async<R: AsyncRead + Unpin>(&mut self, r: &mut R) -> io::Result<usize> {
-        debug_assert!(self.filled < self.buf.len());
-        loop {
-            match r.read(&mut self.buf[self.filled..]).await {
-                Ok(n) => {
-                    self.filled += n;
-                    return Ok(n);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
+        poll_fn(|cx| self.poll_fill(r, cx)).await
     }
 
     /// Parses or scans buffered bytes for the head terminator; on success switches phase.
@@ -341,6 +396,9 @@ impl Conn {
         let unread = self.filled - self.pos;
         if want <= self.buf.len() {
             self.buf.copy_within(self.pos..self.filled, 0);
+        } else if self.pos == 0 {
+            self.buf.resize(want, 0);
+            return;
         } else {
             let mut nb = vec![0u8; want];
             nb[..unread].copy_from_slice(&self.buf[self.pos..self.filled]);
@@ -446,8 +504,34 @@ impl<'a> Request<'a> {
     }
 
     #[inline]
+    pub(crate) fn path_str(&self) -> &'a str {
+        let bytes = self.path();
+        debug_assert!(bytes.is_ascii());
+        // SAFETY: `h1::head` validates every target byte against ASCII `URI_MAP` (`0x21..=0x7E`).
+        unsafe { core::str::from_utf8_unchecked(bytes) }
+    }
+
+    #[inline]
     pub fn query(&self) -> &'a [u8] {
         self.head.query.of(self.raw)
+    }
+
+    #[inline]
+    pub(crate) fn query_str(&self) -> &'a str {
+        let bytes = self.query();
+        debug_assert!(bytes.is_ascii());
+        // SAFETY: `h1::head` validates every target byte against ASCII `URI_MAP` (`0x21..=0x7E`).
+        unsafe { core::str::from_utf8_unchecked(bytes) }
+    }
+
+    /// Authority from an `absolute-form` target (`http://host[:port]/...`), if present.
+    #[inline]
+    pub(crate) fn authority_str(&self) -> Option<&'a str> {
+        let span = self.head.authority?;
+        let bytes = span.of(self.raw);
+        debug_assert!(bytes.is_ascii());
+        // SAFETY: `h1::head` validates every authority byte against ASCII `HOST_PLAIN_LUT`/`IPV6_LUT`.
+        Some(unsafe { core::str::from_utf8_unchecked(bytes) })
     }
 
     #[inline]

@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::into_middleware::{IntoMiddleware, MiddlewareItem};
-use super::route::{HandlerFn, Route};
+use super::into_middleware::{IntoMiddleware, MiddlewareOp};
+use super::route::{HandlerFn, Route, is_valid_param_name, join_route_path};
 use super::router::Router;
 use crate::contracts::support::Responsable;
 use crate::http::{Controller, Method};
@@ -32,15 +32,22 @@ impl IntoResourceAction for ResourceAction {
 
 impl IntoResourceAction for &str {
     fn to_resource_action(&self) -> Option<ResourceAction> {
-        match self.to_lowercase().as_str() {
-            "index" => Some(ResourceAction::Index),
-            "create" => Some(ResourceAction::Create),
-            "store" => Some(ResourceAction::Store),
-            "show" => Some(ResourceAction::Show),
-            "edit" => Some(ResourceAction::Edit),
-            "update" => Some(ResourceAction::Update),
-            "destroy" | "delete" => Some(ResourceAction::Destroy),
-            _ => None,
+        if self.eq_ignore_ascii_case("index") {
+            Some(ResourceAction::Index)
+        } else if self.eq_ignore_ascii_case("create") {
+            Some(ResourceAction::Create)
+        } else if self.eq_ignore_ascii_case("store") {
+            Some(ResourceAction::Store)
+        } else if self.eq_ignore_ascii_case("show") {
+            Some(ResourceAction::Show)
+        } else if self.eq_ignore_ascii_case("edit") {
+            Some(ResourceAction::Edit)
+        } else if self.eq_ignore_ascii_case("update") {
+            Some(ResourceAction::Update)
+        } else if self.eq_ignore_ascii_case("destroy") || self.eq_ignore_ascii_case("delete") {
+            Some(ResourceAction::Destroy)
+        } else {
+            None
         }
     }
 }
@@ -51,15 +58,7 @@ impl IntoResourceAction for String {
     }
 }
 
-struct ResourceHandlers {
-    index: HandlerFn,
-    create: HandlerFn,
-    store: HandlerFn,
-    show: HandlerFn,
-    edit: HandlerFn,
-    update: HandlerFn,
-    destroy: HandlerFn,
-}
+type ResourceHandlerFactory = Box<dyn Fn(ResourceAction) -> HandlerFn>;
 
 /// A fluent builder for configuring and filtering resource controller routes before
 /// committing them to the underlying [`Router`].
@@ -70,12 +69,11 @@ pub struct PendingResourceRegistration<'a> {
     base_name: Option<String>,
     custom_name: Option<String>,
     parameter_name: String,
-    domain: Option<String>,
-    middleware: Vec<MiddlewareItem>,
-    excluded_middleware: Vec<String>,
+    domain: Option<Box<str>>,
+    middleware_ops: Vec<MiddlewareOp>,
     wheres: HashMap<String, String>,
     actions: HashSet<ResourceAction>,
-    handlers: ResourceHandlers,
+    build_handler: ResourceHandlerFactory,
     committed: bool,
 }
 
@@ -87,63 +85,54 @@ impl<'a> PendingResourceRegistration<'a> {
         controller: C,
         base_prefix: Option<String>,
         base_name: Option<String>,
-        domain: Option<String>,
-        middleware: Vec<MiddlewareItem>,
-        excluded_middleware: Vec<String>,
+        domain: Option<Box<str>>,
+        middleware_ops: Vec<MiddlewareOp>,
         wheres: HashMap<String, String>,
     ) -> Self {
-        let c = Arc::new(controller);
-
-        let index_c = Arc::clone(&c);
-        let index: HandlerFn = Arc::new(move |req| {
-            let c = Arc::clone(&index_c);
-            Box::pin(async move { c.index(req).await.to_response() })
+        let controller = Arc::new(controller);
+        let build_handler: ResourceHandlerFactory = Box::new(move |action| {
+            let c = Arc::clone(&controller);
+            match action {
+                ResourceAction::Index => Arc::new(move |req| {
+                    let c = Arc::clone(&c);
+                    Box::pin(async move { c.index(req).await.to_response() })
+                }),
+                ResourceAction::Create => Arc::new(move |req| {
+                    let c = Arc::clone(&c);
+                    Box::pin(async move { c.create(req).await.to_response() })
+                }),
+                ResourceAction::Store => Arc::new(move |req| {
+                    let c = Arc::clone(&c);
+                    Box::pin(async move { c.store(req).await.to_response() })
+                }),
+                ResourceAction::Show => Arc::new(move |req| {
+                    let c = Arc::clone(&c);
+                    Box::pin(async move { c.show(req).await.to_response() })
+                }),
+                ResourceAction::Edit => Arc::new(move |req| {
+                    let c = Arc::clone(&c);
+                    Box::pin(async move { c.edit(req).await.to_response() })
+                }),
+                ResourceAction::Update => Arc::new(move |req| {
+                    let c = Arc::clone(&c);
+                    Box::pin(async move { c.update(req).await.to_response() })
+                }),
+                ResourceAction::Destroy => Arc::new(move |req| {
+                    let c = Arc::clone(&c);
+                    Box::pin(async move { c.destroy(req).await.to_response() })
+                }),
+            }
         });
 
-        let create_c = Arc::clone(&c);
-        let create: HandlerFn = Arc::new(move |req| {
-            let c = Arc::clone(&create_c);
-            Box::pin(async move { c.create(req).await.to_response() })
-        });
-
-        let store_c = Arc::clone(&c);
-        let store: HandlerFn = Arc::new(move |req| {
-            let c = Arc::clone(&store_c);
-            Box::pin(async move { c.store(req).await.to_response() })
-        });
-
-        let show_c = Arc::clone(&c);
-        let show: HandlerFn = Arc::new(move |req| {
-            let c = Arc::clone(&show_c);
-            Box::pin(async move { c.show(req).await.to_response() })
-        });
-
-        let edit_c = Arc::clone(&c);
-        let edit: HandlerFn = Arc::new(move |req| {
-            let c = Arc::clone(&edit_c);
-            Box::pin(async move { c.edit(req).await.to_response() })
-        });
-
-        let update_c = Arc::clone(&c);
-        let update: HandlerFn = Arc::new(move |req| {
-            let c = Arc::clone(&update_c);
-            Box::pin(async move { c.update(req).await.to_response() })
-        });
-
-        let destroy_c = Arc::clone(&c);
-        let destroy: HandlerFn = Arc::new(move |req| {
-            let c = Arc::clone(&destroy_c);
-            Box::pin(async move { c.destroy(req).await.to_response() })
-        });
-
-        let mut actions = HashSet::new();
-        actions.insert(ResourceAction::Index);
-        actions.insert(ResourceAction::Create);
-        actions.insert(ResourceAction::Store);
-        actions.insert(ResourceAction::Show);
-        actions.insert(ResourceAction::Edit);
-        actions.insert(ResourceAction::Update);
-        actions.insert(ResourceAction::Destroy);
+        let actions = HashSet::from([
+            ResourceAction::Index,
+            ResourceAction::Create,
+            ResourceAction::Store,
+            ResourceAction::Show,
+            ResourceAction::Edit,
+            ResourceAction::Update,
+            ResourceAction::Destroy,
+        ]);
 
         Self {
             router,
@@ -153,46 +142,60 @@ impl<'a> PendingResourceRegistration<'a> {
             custom_name: None,
             parameter_name: "id".to_string(),
             domain,
-            middleware,
-            excluded_middleware,
+            middleware_ops,
             wheres,
             actions,
-            handlers: ResourceHandlers {
-                index,
-                create,
-                store,
-                show,
-                edit,
-                update,
-                destroy,
-            },
+            build_handler,
             committed: false,
         }
     }
 
     /// Limit the registered resource routes to the specified actions.
+    ///
+    /// Panics if any provided action name is unrecognized.
     pub fn only<A: IntoResourceAction>(mut self, actions: &[A]) -> Self {
         let set: HashSet<ResourceAction> = actions
             .iter()
-            .filter_map(|a| a.to_resource_action())
+            .map(|a| {
+                a.to_resource_action().unwrap_or_else(|| {
+                    panic!(
+                        "Unknown resource action passed to `only()`: expected one of index, create, store, show, edit, update, destroy"
+                    )
+                })
+            })
             .collect();
         self.actions.retain(|a| set.contains(a));
         self
     }
 
     /// Exclude the specified actions from the registered resource routes.
+    ///
+    /// Panics if any provided action name is unrecognized.
     pub fn except<A: IntoResourceAction>(mut self, actions: &[A]) -> Self {
         let set: HashSet<ResourceAction> = actions
             .iter()
-            .filter_map(|a| a.to_resource_action())
+            .map(|a| {
+                a.to_resource_action().unwrap_or_else(|| {
+                    panic!(
+                        "Unknown resource action passed to `except()`: expected one of index, create, store, show, edit, update, destroy"
+                    )
+                })
+            })
             .collect();
         self.actions.retain(|a| !set.contains(a));
         self
     }
 
     /// Override the resource route parameter name in paths (defaults to `"id"`).
+    ///
+    /// Panics if `param` is empty or contains invalid parameter characters.
     pub fn parameter(mut self, param: impl Into<String>) -> Self {
-        self.parameter_name = param.into();
+        let param = param.into();
+        assert!(
+            is_valid_param_name(&param),
+            "Invalid resource parameter name `{param}`: must be non-empty ASCII alphanumeric, `_`, or `-`"
+        );
+        self.parameter_name = param;
         self
     }
 
@@ -204,17 +207,23 @@ impl<'a> PendingResourceRegistration<'a> {
 
     /// Attach middleware to all routes in this resource.
     pub fn middleware(mut self, middleware: impl IntoMiddleware) -> Self {
-        self.middleware.extend(middleware.into_middleware_items());
+        self.middleware_ops.extend(
+            middleware
+                .into_middleware_items()
+                .into_iter()
+                .map(MiddlewareOp::Add),
+        );
         self
     }
 
-    /// Exclude middleware aliases from all routes in this resource.
+    /// Exclude middleware aliases, groups, or instances from all routes in this resource.
     pub fn without_middleware(mut self, middleware: impl IntoMiddleware) -> Self {
-        for item in middleware.into_middleware_items() {
-            if let MiddlewareItem::Alias(name) = item {
-                self.excluded_middleware.push(name);
-            }
-        }
+        self.middleware_ops.extend(
+            middleware
+                .into_middleware_items()
+                .into_iter()
+                .map(MiddlewareOp::Remove),
+        );
         self
     }
 
@@ -225,9 +234,7 @@ impl<'a> PendingResourceRegistration<'a> {
         }
         self.committed = true;
 
-        let compiled_middleware = self
-            .router
-            .compile_route_middlewares(&self.middleware, &self.excluded_middleware);
+        let compiled_middleware = self.router.compile_route_middlewares(&self.middleware_ops);
 
         let param_suffix = format!("{{{}}}", self.parameter_name);
         let edit_suffix = format!("{{{}}}/edit", self.parameter_name);
@@ -241,45 +248,45 @@ impl<'a> PendingResourceRegistration<'a> {
             match &self.base_name {
                 Some(p) => {
                     if p.ends_with('.') || p.ends_with('-') {
-                        format!("{}{}.{}", p, base_name, action)
+                        format!("{p}{base_name}.{action}")
                     } else {
-                        format!("{}.{}.{}", p, base_name, action)
+                        format!("{p}.{base_name}.{action}")
                     }
                 }
-                None => format!("{}.{}", base_name, action),
+                None => format!("{base_name}.{action}"),
             }
         };
 
-        let route_specs = [
-            (ResourceAction::Index, vec![Method::Get], None, "index"),
+        let route_specs: [(ResourceAction, &[Method], Option<&str>, &str); 7] = [
+            (ResourceAction::Index, &[Method::Get], None, "index"),
             (
                 ResourceAction::Create,
-                vec![Method::Get],
+                &[Method::Get],
                 Some("create"),
                 "create",
             ),
-            (ResourceAction::Store, vec![Method::Post], None, "store"),
+            (ResourceAction::Store, &[Method::Post], None, "store"),
             (
                 ResourceAction::Show,
-                vec![Method::Get],
+                &[Method::Get],
                 Some(param_suffix.as_str()),
                 "show",
             ),
             (
                 ResourceAction::Edit,
-                vec![Method::Get],
+                &[Method::Get],
                 Some(edit_suffix.as_str()),
                 "edit",
             ),
             (
                 ResourceAction::Update,
-                vec![Method::Put, Method::Patch],
+                &[Method::Put, Method::Patch],
                 Some(param_suffix.as_str()),
                 "update",
             ),
             (
                 ResourceAction::Destroy,
-                vec![Method::Delete],
+                &[Method::Delete],
                 Some(param_suffix.as_str()),
                 "destroy",
             ),
@@ -290,34 +297,19 @@ impl<'a> PendingResourceRegistration<'a> {
                 continue;
             }
 
-            let handler = match action {
-                ResourceAction::Index => Arc::clone(&self.handlers.index),
-                ResourceAction::Create => Arc::clone(&self.handlers.create),
-                ResourceAction::Store => Arc::clone(&self.handlers.store),
-                ResourceAction::Show => Arc::clone(&self.handlers.show),
-                ResourceAction::Edit => Arc::clone(&self.handlers.edit),
-                ResourceAction::Update => Arc::clone(&self.handlers.update),
-                ResourceAction::Destroy => Arc::clone(&self.handlers.destroy),
-            };
-
-            let path = build_path(self.base_prefix.as_deref(), &self.resource, suffix);
-            let path = if path != "/" {
-                path.trim_end_matches('/').to_string()
-            } else {
-                path
-            };
-
+            let handler = (self.build_handler)(action);
+            let path = join_route_path(self.base_prefix.as_deref(), &self.resource, suffix);
             let route_name = make_route_name(name_suffix);
 
             let route = Route::with_details(
                 handler,
-                compiled_middleware.clone(),
+                &compiled_middleware,
                 Some(route_name),
                 self.domain.clone(),
                 self.wheres.clone(),
             );
 
-            self.router.insert_route_for_methods(&methods, &path, route);
+            self.router.insert_route_for_methods(methods, &path, route);
         }
     }
 }
@@ -325,34 +317,5 @@ impl<'a> PendingResourceRegistration<'a> {
 impl<'a> Drop for PendingResourceRegistration<'a> {
     fn drop(&mut self) {
         self.commit();
-    }
-}
-
-fn build_path(prefix: Option<&str>, resource: &str, suffix: Option<&str>) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-
-    if let Some(p) = prefix {
-        let trimmed_p = p.trim_matches('/');
-        if !trimmed_p.is_empty() {
-            parts.push(trimmed_p);
-        }
-    }
-
-    let trimmed_r = resource.trim_matches('/');
-    if !trimmed_r.is_empty() {
-        parts.push(trimmed_r);
-    }
-
-    if let Some(s) = suffix {
-        let trimmed_s = s.trim_matches('/');
-        if !trimmed_s.is_empty() {
-            parts.push(trimmed_s);
-        }
-    }
-
-    if parts.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", parts.join("/"))
     }
 }

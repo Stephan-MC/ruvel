@@ -51,25 +51,43 @@ const URI_BYTE_LUT: [bool; 256] = {
     lut
 };
 
-/// 256-entry lookup table for visible ASCII bytes allowed inside an authority host segment.
-const HOST_BYTE_LUT: [bool; 256] = {
-    let mut lut = [false; 256];
-    let mut b = 0usize;
-    while b < 256 {
-        let ch = b as u8;
-        lut[b] = ch >= 0x21 && ch <= 0x7E && !matches!(ch, b'@' | b'/' | b'?' | b'#' | b'\\');
-        b += 1;
-    }
-    lut
-};
-
-/// 256-entry lookup table for plain host characters (valid [`HOST_BYTE_LUT`] excluding `:`, `[`, `]`).
+/// 256-entry lookup table for RFC 3986 `unreserved / sub-delims` characters permitted
+/// directly inside a `reg-name` host (excluding `%`, `:`, `[`, `]`).
 const HOST_PLAIN_LUT: [bool; 256] = {
     let mut lut = [false; 256];
     let mut b = 0usize;
     while b < 256 {
         let ch = b as u8;
-        lut[b] = HOST_BYTE_LUT[b] && !matches!(ch, b':' | b'[' | b']');
+        lut[b] = ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            );
+        b += 1;
+    }
+    lut
+};
+
+/// 256-entry lookup table for bytes permitted inside an IPv6 address literal (`HEXDIG`, `:`, `.`).
+const IPV6_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let ch = b as u8;
+        lut[b] = ch.is_ascii_hexdigit() || ch == b':' || ch == b'.';
         b += 1;
     }
     lut
@@ -92,6 +110,9 @@ pub(crate) fn is_valid_scheme(scheme: &[u8]) -> bool {
 }
 
 /// Validate a `Host` / `:authority` byte slice in a single pass (`uri-host [ ":" port ]`).
+///
+/// Handles both plain `reg-name` and `reg-name:port` inline on the hot path, deferring only
+/// percent-encoded hostnames and bracketed IP-literals to [`validate_host_slow`].
 #[inline]
 pub(crate) fn is_valid_host_bytes(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
@@ -104,41 +125,28 @@ pub(crate) fn is_valid_host_bytes(bytes: &[u8]) -> bool {
     if i == bytes.len() {
         return true;
     }
-    validate_host_port_from(bytes, i, false)
-}
-
-/// Validate `CONNECT` authority-form (`uri-host ":" port`) where port is required (`1..=65535`).
-#[inline]
-pub(crate) fn is_valid_authority_bytes(bytes: &[u8]) -> bool {
-    validate_host_port_from(bytes, 0, true)
+    if bytes[i] == b':' {
+        return i > 0 && parse_valid_port(&bytes[i + 1..]).is_some();
+    }
+    validate_host_slow(bytes, i)
 }
 
 #[cold]
 #[inline(never)]
-fn validate_host_port_from(bytes: &[u8], mut i: usize, require_port: bool) -> bool {
-    if bytes.is_empty() {
-        return false;
-    }
-
+fn validate_host_slow(bytes: &[u8], mut i: usize) -> bool {
     if i == 0 && bytes[0] == b'[' {
-        let mut j = 1;
-        while j < bytes.len() && bytes[j] != b']' {
-            if !HOST_BYTE_LUT[bytes[j] as usize] || bytes[j] == b'[' {
-                return false;
-            }
-            j += 1;
-        }
-        if j == 1 || j >= bytes.len() {
+        let Some(close) = bytes[1..].iter().position(|&b| b == b']').map(|p| p + 1) else {
+            return false;
+        };
+        let literal = &bytes[1..close];
+        if !is_valid_ip_literal(literal) {
             return false;
         }
-        j += 1;
-        if j == bytes.len() {
-            return !require_port;
+        let rest = &bytes[close + 1..];
+        if rest.is_empty() {
+            return true;
         }
-        if bytes[j] != b':' {
-            return false;
-        }
-        return parse_valid_port(&bytes[j + 1..]).is_some();
+        return rest[0] == b':' && parse_valid_port(&rest[1..]).is_some();
     }
 
     while i < bytes.len() {
@@ -146,18 +154,60 @@ fn validate_host_port_from(bytes: &[u8], mut i: usize, require_port: bool) -> bo
         if b == b':' {
             return i > 0 && parse_valid_port(&bytes[i + 1..]).is_some();
         }
+        if b == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
         if !HOST_PLAIN_LUT[b as usize] {
             return false;
         }
         i += 1;
     }
 
-    !require_port
+    true
+}
+
+/// Validate RFC 3986 §3.2.2 `IP-literal` interior (`IPv6address / IPvFuture`).
+fn is_valid_ip_literal(literal: &[u8]) -> bool {
+    if literal.is_empty() {
+        return false;
+    }
+    if matches!(literal[0], b'v' | b'V') {
+        // IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )
+        let Some(dot) = literal[1..].iter().position(|&b| b == b'.').map(|p| p + 1) else {
+            return false;
+        };
+        let ver = &literal[1..dot];
+        let body = &literal[dot + 1..];
+        return !ver.is_empty()
+            && ver.iter().all(u8::is_ascii_hexdigit)
+            && !body.is_empty()
+            && body
+                .iter()
+                .all(|&b| HOST_PLAIN_LUT[b as usize] || b == b':');
+    }
+    // IPv6 address literal: must contain at least one `:` and only `HEXDIG`, `:`, `.`.
+    let mut has_colon = false;
+    for &b in literal {
+        if !IPV6_LUT[b as usize] {
+            return false;
+        }
+        if b == b':' {
+            has_colon = true;
+        }
+    }
+    has_colon
 }
 
 /// Validate and parse a canonical TCP port (`1..=65535`, no leading zeros).
 #[inline]
-pub(crate) fn parse_valid_port(port: &[u8]) -> Option<u16> {
+fn parse_valid_port(port: &[u8]) -> Option<u16> {
     if port.is_empty() || port.len() > 5 || port[0] == b'0' {
         return None;
     }

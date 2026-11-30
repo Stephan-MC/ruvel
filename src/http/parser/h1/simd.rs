@@ -10,15 +10,16 @@ use crate::constants::{REQUEST_HEADER_SIZE, REQUEST_LINE_SIZE};
 use crate::http::Status as HttpStatus;
 
 use super::head::{
-    HEADER_VALUE_MAP, ParseStatus, ParsedHead, SpanSink, TOKEN_MAP, URI_MAP, consume_crlf,
-    parse_method, parse_version, skip_colon_and_ows, span, trim_trailing_ows, validate_target,
+    ParseStatus, ParsedHead, SpanSink, TOKEN_MAP, URI_MAP, consume_crlf, parse_method,
+    parse_version, scan_header_name_scalar, scan_header_value_scalar, skip_colon_and_ows, span,
+    trim_trailing_ows, validate_target,
 };
 
 /// Nibble lookup tables for RFC 9110 `tchar` validation via `vpshufb`.
 /// For any byte `b`:
 /// - `b >= 0x80` -> `vpshufb(TCHAR_LO_LUT, b)` returns `0` automatically.
 /// - `b < 0x80` -> `(TCHAR_LO_LUT[b & 0x0F] & TCHAR_HI_LUT[b >> 4]) != 0` iff `b` is a valid `tchar`.
-pub(crate) const TCHAR_HI_LUT: [u8; 16] = [
+const TCHAR_HI_LUT: [u8; 16] = [
     0x00, // 0x0_
     0x00, // 0x1_
     0x01, // 0x2_: !#$%&'*+-.
@@ -30,7 +31,7 @@ pub(crate) const TCHAR_HI_LUT: [u8; 16] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-pub(crate) const TCHAR_LO_LUT: [u8; 16] = const {
+const TCHAR_LO_LUT: [u8; 16] = const {
     let mut lo = [0u8; 16];
     let mut b = 0usize;
     while b < 128 {
@@ -147,7 +148,7 @@ pub(crate) unsafe fn parse_request_avx512(
         Some(v) => v,
         None => return Ok(ParseStatus::Partial),
     };
-    let (path, query) = validate_target(buf, path_start_off, path_end_off, method)?;
+    let (path, query, authority) = validate_target(buf, path_start_off, path_end_off, method)?;
 
     // 4. Headers (bounded by REQUEST_HEADER_SIZE excluding the request line)
     let rem = unsafe { end.offset_from(next_ptr) as usize };
@@ -160,6 +161,7 @@ pub(crate) unsafe fn parse_request_avx512(
                 target: span(path_start_off, path_end_off),
                 path,
                 query,
+                authority,
                 version,
                 headers_len,
                 consumed,
@@ -323,6 +325,7 @@ pub(crate) unsafe fn parse_headers_avx512_from(
         // Header value
         let val_start = ptr;
         off = unsafe { ptr.offset_from(win_base) as usize };
+        let mut val_done = false;
         if off < win_len {
             let v_idx = (stop_val >> off).trailing_zeros() as usize;
             abs_idx = off + v_idx;
@@ -331,28 +334,15 @@ pub(crate) unsafe fn parse_headers_avx512_from(
                 if unsafe { *ptr } != b'\r' {
                     return Err(HttpStatus::BadRequest);
                 }
+                val_done = true;
             } else {
                 if win_len < 64 {
                     return Ok(ParseStatus::Partial);
                 }
                 ptr = unsafe { win_base.add(64) };
-                loop {
-                    load_window_val_only!(ptr);
-                    let v_idx2 = stop_val.trailing_zeros() as usize;
-                    if v_idx2 < win_len {
-                        ptr = unsafe { win_base.add(v_idx2) };
-                        if unsafe { *ptr } == b'\r' {
-                            break;
-                        }
-                        return Err(HttpStatus::BadRequest);
-                    }
-                    if win_len < 64 {
-                        return Ok(ParseStatus::Partial);
-                    }
-                    ptr = unsafe { win_base.add(64) };
-                }
             }
-        } else {
+        }
+        if !val_done {
             loop {
                 load_window_val_only!(ptr);
                 let v_idx2 = stop_val.trailing_zeros() as usize;
@@ -462,7 +452,7 @@ pub(crate) unsafe fn parse_request_avx2(
         Some(v) => v,
         None => return Ok(ParseStatus::Partial),
     };
-    let (path, query) = validate_target(buf, path_start_off, path_end_off, method)?;
+    let (path, query, authority) = validate_target(buf, path_start_off, path_end_off, method)?;
 
     // 4. Headers (bounded by REQUEST_HEADER_SIZE excluding the request line)
     let rem = unsafe { end.offset_from(next_ptr) as usize };
@@ -475,6 +465,7 @@ pub(crate) unsafe fn parse_request_avx2(
                 target: span(path_start_off, path_end_off),
                 path,
                 query,
+                authority,
                 version,
                 headers_len,
                 consumed,
@@ -623,19 +614,10 @@ pub(crate) unsafe fn parse_headers_avx2_from(
                 ptr = unsafe { win_base.add(32) };
                 loop {
                     if !load_window_full_avx2!(ptr) {
-                        while ptr < end {
-                            let b = unsafe { *ptr };
-                            if TOKEN_MAP[b as usize] == 0 {
-                                if b == b':' {
-                                    break;
-                                }
-                                return Err(HttpStatus::BadRequest);
-                            }
-                            ptr = unsafe { ptr.add(1) };
-                        }
-                        if ptr == end {
-                            return Ok(ParseStatus::Partial);
-                        }
+                        ptr = match unsafe { scan_header_name_scalar(ptr, end)? } {
+                            ParseStatus::Complete(p) => p,
+                            ParseStatus::Partial => return Ok(ParseStatus::Partial),
+                        };
                         break;
                     }
                     let idx2 = non_tchar.trailing_zeros() as usize;
@@ -662,19 +644,10 @@ pub(crate) unsafe fn parse_headers_avx2_from(
                 }
                 return Err(HttpStatus::BadRequest);
             }
-            while ptr < end {
-                let b = unsafe { *ptr };
-                if TOKEN_MAP[b as usize] == 0 {
-                    if b == b':' {
-                        break;
-                    }
-                    return Err(HttpStatus::BadRequest);
-                }
-                ptr = unsafe { ptr.add(1) };
-            }
-            if ptr == end {
-                return Ok(ParseStatus::Partial);
-            }
+            ptr = match unsafe { scan_header_name_scalar(ptr, end)? } {
+                ParseStatus::Complete(p) => p,
+                ParseStatus::Partial => return Ok(ParseStatus::Partial),
+            };
             if ptr == name_start {
                 return Err(HttpStatus::BadRequest);
             }
@@ -685,6 +658,7 @@ pub(crate) unsafe fn parse_headers_avx2_from(
         // Header value (lazy val_only reloads on multi-chunk values)
         let val_start = ptr;
         off = unsafe { ptr.offset_from(win_base) as usize };
+        let mut val_done = false;
         if off < win_len {
             let v_idx = (stop_val >> off).trailing_zeros() as usize;
             let abs_idx = off + v_idx;
@@ -693,52 +667,18 @@ pub(crate) unsafe fn parse_headers_avx2_from(
                 if unsafe { *ptr } != b'\r' {
                     return Err(HttpStatus::BadRequest);
                 }
+                val_done = true;
             } else {
                 ptr = unsafe { win_base.add(32) };
-                loop {
-                    if !load_window_val_only_avx2!(ptr) {
-                        while ptr < end {
-                            let b = unsafe { *ptr };
-                            if HEADER_VALUE_MAP[b as usize] == 0 {
-                                if b == b'\r' {
-                                    break;
-                                }
-                                return Err(HttpStatus::BadRequest);
-                            }
-                            ptr = unsafe { ptr.add(1) };
-                        }
-                        if ptr == end {
-                            return Ok(ParseStatus::Partial);
-                        }
-                        break;
-                    }
-                    let v_idx2 = stop_val.trailing_zeros() as usize;
-                    if v_idx2 < 32 {
-                        ptr = unsafe { win_base.add(v_idx2) };
-                        if unsafe { *ptr } == b'\r' {
-                            break;
-                        }
-                        return Err(HttpStatus::BadRequest);
-                    }
-                    ptr = unsafe { win_base.add(32) };
-                }
             }
-        } else {
+        }
+        if !val_done {
             loop {
                 if !load_window_val_only_avx2!(ptr) {
-                    while ptr < end {
-                        let b = unsafe { *ptr };
-                        if HEADER_VALUE_MAP[b as usize] == 0 {
-                            if b == b'\r' {
-                                break;
-                            }
-                            return Err(HttpStatus::BadRequest);
-                        }
-                        ptr = unsafe { ptr.add(1) };
-                    }
-                    if ptr == end {
-                        return Ok(ParseStatus::Partial);
-                    }
+                    ptr = match unsafe { scan_header_value_scalar(ptr, end)? } {
+                        ParseStatus::Complete(p) => p,
+                        ParseStatus::Partial => return Ok(ParseStatus::Partial),
+                    };
                     break;
                 }
                 let v_idx2 = stop_val.trailing_zeros() as usize;
@@ -844,7 +784,7 @@ pub(crate) unsafe fn parse_request_sse2(
         Some(v) => v,
         None => return Ok(ParseStatus::Partial),
     };
-    let (path, query) = validate_target(buf, path_start_off, path_end_off, method)?;
+    let (path, query, authority) = validate_target(buf, path_start_off, path_end_off, method)?;
 
     // 4. Headers (bounded by REQUEST_HEADER_SIZE excluding the request line)
     let rem = unsafe { end.offset_from(next_ptr) as usize };
@@ -857,6 +797,7 @@ pub(crate) unsafe fn parse_request_sse2(
                 target: span(path_start_off, path_end_off),
                 path,
                 query,
+                authority,
                 version,
                 headers_len,
                 consumed,
@@ -900,19 +841,10 @@ pub(crate) unsafe fn parse_headers_sse2_from(
         }
 
         let name_start = ptr;
-        while ptr < end {
-            let b = unsafe { *ptr };
-            if TOKEN_MAP[b as usize] == 0 {
-                if b == b':' {
-                    break;
-                }
-                return Err(HttpStatus::BadRequest);
-            }
-            ptr = unsafe { ptr.add(1) };
-        }
-        if ptr == end {
-            return Ok(ParseStatus::Partial);
-        }
+        ptr = match unsafe { scan_header_name_scalar(ptr, end)? } {
+            ParseStatus::Complete(p) => p,
+            ParseStatus::Partial => return Ok(ParseStatus::Partial),
+        };
         if ptr == name_start {
             return Err(HttpStatus::BadRequest);
         }
@@ -940,19 +872,10 @@ pub(crate) unsafe fn parse_headers_sse2_from(
             ptr = unsafe { ptr.add(16) };
         }
         if !found_cr {
-            while ptr < end {
-                let b = unsafe { *ptr };
-                if HEADER_VALUE_MAP[b as usize] == 0 {
-                    if b == b'\r' {
-                        break;
-                    }
-                    return Err(HttpStatus::BadRequest);
-                }
-                ptr = unsafe { ptr.add(1) };
-            }
-            if ptr == end {
-                return Ok(ParseStatus::Partial);
-            }
+            ptr = match unsafe { scan_header_value_scalar(ptr, end)? } {
+                ParseStatus::Complete(p) => p,
+                ParseStatus::Partial => return Ok(ParseStatus::Partial),
+            };
         }
 
         let val_end = unsafe { trim_trailing_ows(val_start, ptr) };

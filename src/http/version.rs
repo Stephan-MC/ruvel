@@ -25,7 +25,7 @@ impl From<&str> for Version {
         match value {
             "HTTP/1.0" => Self::Http1_0,
             "HTTP/1.1" => Self::Http1_1,
-            "HTTP/2" => Self::Http2,
+            "HTTP/2" | "HTTP/2.0" => Self::Http2,
             "HTTP/3" => Self::Http3,
             _ => Self::Unknown,
         }
