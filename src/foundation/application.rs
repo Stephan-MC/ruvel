@@ -10,7 +10,7 @@ use crate::container::Container;
 use crate::database::{DatabaseManager, DatabaseServiceProvider};
 use crate::events::EventServiceProvider;
 use crate::http::parser::h1;
-use crate::http::{Kernel, Request, Response, Status};
+use crate::http::{Kernel, Method, Request, Response, Status};
 use crate::routing::{Router, RoutingServiceProvider};
 use crate::support::{LogServiceProvider, ServiceProvider};
 
@@ -311,7 +311,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, kern
 
             let (req, is_head, keep_alive) = {
                 let raw = conn.request(frame);
-                let is_head = raw.method() == h1::Method::Head;
+                let is_head = raw.method() == Method::Head;
                 let keep_alive = raw.keep_alive();
                 match Request::from_h1(raw) {
                     Ok(req) => (req, is_head, keep_alive),

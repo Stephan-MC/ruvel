@@ -22,7 +22,7 @@ use crate::http::Status as HttpStatus;
 use crate::http::parser::Status;
 
 pub use conn::{Conn, Frame, Request};
-pub use head::{Body, Head, Method, Span};
+pub use head::{Body, Head, Span};
 
 /// One complete HTTP/1.x request parsed from an immutable byte slice via [`parse_slice`].
 pub struct SliceRequest<'a> {
@@ -63,7 +63,10 @@ pub fn parse_slice_into<'a>(
                 Ok(Status::Incomplete)
             };
         }
-        Err(status) => return classify_head_error(buf, status),
+        Err(status) => {
+            head::classify_head_error(buf, status)?;
+            return Ok(Status::Incomplete);
+        }
     };
 
     let (body, consumed) = match head.body {
@@ -91,32 +94,6 @@ pub fn parse_slice_into<'a>(
     };
 
     Ok(Status::Complete((head_len, body), consumed))
-}
-
-#[cold]
-#[inline(never)]
-fn classify_head_error<'a>(
-    buf: &[u8],
-    status: HttpStatus,
-) -> Result<Status<SliceParts<'a>>, HttpStatus> {
-    let scan_limit = buf.len().min(REQUEST_HEADER_SIZE);
-    match head::find_head_end(&buf[..scan_limit], 0) {
-        Err(()) => Err(HttpStatus::BadRequest),
-        Ok(None) => {
-            if buf.len() >= REQUEST_HEADER_SIZE {
-                Err(HttpStatus::RequestHeaderFieldsTooLarge)
-            } else {
-                Ok(Status::Incomplete)
-            }
-        }
-        Ok(Some(len)) => {
-            if len > REQUEST_HEADER_SIZE {
-                Err(HttpStatus::RequestHeaderFieldsTooLarge)
-            } else {
-                Err(status)
-            }
-        }
-    }
 }
 
 /// Parse one complete HTTP/1.x request from the leading bytes of an immutable slice `buf`,
@@ -150,6 +127,7 @@ mod tests {
         MAX_REQUEST_BODY_SIZE, MAX_REQUEST_HEADERS, REQUEST_BODY_SIZE, REQUEST_BUFFER_SIZE,
         REQUEST_HEADER_SIZE,
     };
+    use crate::http::Method;
     use crate::http::parser::Error;
 
     /// Hands out at most `step` bytes per read(): worst-case TCP fragmentation.
@@ -908,25 +886,16 @@ Cookie: session=abcdef; theme=dark; padding=0123456789abcdef0123456789abcdef\r\n
     }
 
     #[test]
-    fn custom_method_inline_limit() {
-        let ok_token = "X".repeat(23);
-        let ok_req = format!("{ok_token} / HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        let Status::Complete(parsed, consumed) =
-            parse_slice(ok_req.as_bytes()).expect("23-byte custom method must succeed")
-        else {
-            panic!("expected complete request");
-        };
-        assert_eq!(consumed, ok_req.len());
-        assert!(parsed.head.method.is_other());
-        assert_eq!(parsed.head.method.as_str(), ok_token);
-        assert_eq!(parsed.head.method, Method::from(ok_token.as_str()));
-
-        let too_long_token = "X".repeat(24);
-        let long_req = format!("{too_long_token} / HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert_eq!(
-            parse_slice(long_req.as_bytes()).err(),
-            Some(HttpStatus::NotImplemented)
-        );
+    fn unknown_methods_are_501_and_malformed_methods_are_400() {
+        for tok in ["PURGE".to_string(), "get".to_string(), "X".repeat(24)] {
+            let req = format!("{tok} / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            assert_eq!(
+                parse_slice(req.as_bytes()).err(),
+                Some(HttpStatus::NotImplemented),
+                "{tok}"
+            );
+            assert_eq!(status(req.as_bytes()), Some(501), "{tok}");
+        }
 
         let bad_long = format!("{}X( / HTTP/1.1\r\nHost: localhost\r\n\r\n", "X".repeat(23));
         assert_eq!(

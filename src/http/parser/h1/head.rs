@@ -7,11 +7,10 @@ use core::mem::MaybeUninit;
 #[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use crate::constants::MAX_REQUEST_HEADERS;
+use crate::constants::{MAX_REQUEST_HEADERS, REQUEST_HEADER_SIZE};
+use crate::http::Method;
 use crate::http::Status as HttpStatus;
 use crate::http::parser::semantics;
-
-pub use crate::http::Method;
 
 #[cfg(target_arch = "x86_64")]
 mod cpu_tier {
@@ -117,34 +116,26 @@ pub(crate) enum ParseStatus<T> {
     Partial,
 }
 
-/// Monomorphized header sink writing 16-byte `(Span, Span)` offsets into caller storage.
-pub(crate) trait HeaderSink<'buf> {
-    fn capacity(&self) -> usize;
-
-    unsafe fn write_header(
-        &mut self,
-        index: usize,
-        base: *const u8,
-        name_start: *const u8,
-        name_end: *const u8,
-        val_start: *const u8,
-        val_end: *const u8,
-    );
+/// Slice-backed sink writing 16-byte `(Span, Span)` header offsets directly into caller storage.
+pub(crate) struct SpanSink<'a> {
+    slots: &'a mut [MaybeUninit<(Span, Span)>],
 }
 
-pub(crate) struct SpanHeaderSink {
-    pub(crate) ptr: *mut MaybeUninit<(Span, Span)>,
-    pub(crate) cap: usize,
-}
-
-impl<'buf> HeaderSink<'buf> for SpanHeaderSink {
+impl<'a> SpanSink<'a> {
     #[inline(always)]
-    fn capacity(&self) -> usize {
-        self.cap
+    pub(crate) fn new(slots: &'a mut [MaybeUninit<(Span, Span)>]) -> Self {
+        Self { slots }
     }
 
     #[inline(always)]
-    unsafe fn write_header(
+    pub(crate) fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// # Safety
+    /// Caller must ensure `index < self.slots.len()` and valid pointer ordering from `base`.
+    #[inline(always)]
+    pub(crate) unsafe fn write_header(
         &mut self,
         index: usize,
         base: *const u8,
@@ -153,12 +144,24 @@ impl<'buf> HeaderSink<'buf> for SpanHeaderSink {
         val_start: *const u8,
         val_end: *const u8,
     ) {
+        debug_assert!(index < self.slots.len());
         unsafe {
-            assert_unchecked(index < self.cap);
-            self.ptr.add(index).write(MaybeUninit::new((
+            assert_unchecked(index < self.slots.len());
+            self.slots.get_unchecked_mut(index).write((
                 span_ptrs(base, name_start, name_end),
                 span_ptrs(base, val_start, val_end),
-            )));
+            ));
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure `count <= self.slots.len()` and `self.slots[..count]` are initialized.
+    #[inline(always)]
+    pub(crate) unsafe fn into_init(self, count: usize) -> &'a [(Span, Span)] {
+        debug_assert!(count <= self.slots.len());
+        unsafe {
+            assert_unchecked(count <= self.slots.len());
+            core::slice::from_raw_parts(self.slots.as_ptr().cast::<(Span, Span)>(), count)
         }
     }
 }
@@ -173,23 +176,8 @@ pub(crate) struct ParsedHead {
     pub consumed: usize,
 }
 
-// RFC 9110 tchar lookup table (1 = valid tchar, 0 = invalid)
-pub(crate) const TOKEN_MAP: [u8; 256] = const {
-    let mut map = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let b = i as u8;
-        if matches!(
-            b,
-            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
-                | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
-        ) {
-            map[i] = 1;
-        }
-        i += 1;
-    }
-    map
-};
+// RFC 9110 tchar lookup table shared with `http::Method` (1 = valid tchar, 0 = invalid).
+pub(crate) use crate::http::parser::semantics::TOKEN_MAP;
 
 // Fast request-target byte table (`0x21..=0x7E`); semantic URI rules are enforced after scanning.
 pub(crate) const URI_MAP: [u8; 256] = const {
@@ -254,36 +242,28 @@ pub(crate) unsafe fn parse_method(
             if w4 == u32::from_le_bytes(*b"GET ") {
                 return Ok(Some((Method::Get, unsafe { ptr.add(4) })));
             }
-            if (word & 0x00FF_FFFF_FFFF) == (u64::from_le_bytes(*b"POST \0\0\0") & 0x00FF_FFFF_FFFF)
-            {
+            if (word & 0x00FF_FFFF_FFFF) == u64::from_le_bytes(*b"POST \0\0\0") {
                 return Ok(Some((Method::Post, unsafe { ptr.add(5) })));
             }
             if w4 == u32::from_le_bytes(*b"PUT ") {
                 return Ok(Some((Method::Put, unsafe { ptr.add(4) })));
             }
-            if (word & 0x00FF_FFFF_FFFF) == (u64::from_le_bytes(*b"HEAD \0\0\0") & 0x00FF_FFFF_FFFF)
-            {
+            if (word & 0x00FF_FFFF_FFFF) == u64::from_le_bytes(*b"HEAD \0\0\0") {
                 return Ok(Some((Method::Head, unsafe { ptr.add(5) })));
             }
-            if (word & 0x00FF_FFFF_FFFF_FFFF)
-                == (u64::from_le_bytes(*b"DELETE \0") & 0x00FF_FFFF_FFFF_FFFF)
-            {
+            if (word & 0x00FF_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"DELETE \0") {
                 return Ok(Some((Method::Delete, unsafe { ptr.add(7) })));
             }
             if word == u64::from_le_bytes(*b"OPTIONS ") {
                 return Ok(Some((Method::Options, unsafe { ptr.add(8) })));
             }
-            if (word & 0x0000_FFFF_FFFF_FFFF)
-                == (u64::from_le_bytes(*b"PATCH \0\0") & 0x0000_FFFF_FFFF_FFFF)
-            {
+            if (word & 0x0000_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"PATCH \0\0") {
                 return Ok(Some((Method::Patch, unsafe { ptr.add(6) })));
             }
             if word == u64::from_le_bytes(*b"CONNECT ") {
                 return Ok(Some((Method::Connect, unsafe { ptr.add(8) })));
             }
-            if (word & 0x0000_FFFF_FFFF_FFFF)
-                == (u64::from_le_bytes(*b"TRACE \0\0") & 0x0000_FFFF_FFFF_FFFF)
-            {
+            if (word & 0x0000_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"TRACE \0\0") {
                 return Ok(Some((Method::Trace, unsafe { ptr.add(6) })));
             }
         }
@@ -298,7 +278,7 @@ pub(crate) unsafe fn parse_method(
             }
             let slice =
                 unsafe { core::slice::from_raw_parts(start, ptr.offset_from(start) as usize) };
-            let method = Method::from_bytes(slice).ok_or(HttpStatus::NotImplemented)?;
+            let method = Method::from_bytes(slice)?;
             return Ok(Some((method, unsafe { ptr.add(1) })));
         }
         if TOKEN_MAP[b as usize] == 0 {
@@ -412,38 +392,94 @@ unsafe fn parse_version_cold(
 /// Parses standalone HTTP headers (chunked trailers) into 16-byte `(Span, Span)` offsets
 /// with strict `\r\n` enforcement.
 #[inline]
-pub(crate) unsafe fn parse_headers_only(
+pub(crate) fn parse_headers_only<'a>(
     buf: &[u8],
-    headers: &mut [MaybeUninit<(Span, Span)>],
-) -> Result<ParseStatus<(usize, usize)>, HttpStatus> {
-    let mut sink = SpanHeaderSink {
-        ptr: headers.as_mut_ptr(),
-        cap: headers.len(),
-    };
-    #[cfg(target_arch = "x86_64")]
-    if buf.len() >= 32 && cpu_tier::get() == cpu_tier::AVX512 {
-        return unsafe { super::simd::parse_headers_avx512(buf, &mut sink) };
-    }
+    headers: &'a mut [MaybeUninit<(Span, Span)>],
+) -> Result<ParseStatus<(&'a [(Span, Span)], usize)>, HttpStatus> {
+    let mut sink = SpanSink::new(headers);
     let base = buf.as_ptr();
     let end = unsafe { base.add(buf.len()) };
-    match unsafe { parse_headers_scalar(base, base, end, &mut sink)? } {
+    match unsafe { dispatch_parse_headers(base, base, end, &mut sink)? } {
         ParseStatus::Complete((count, next_ptr)) => {
             let consumed = unsafe { next_ptr.offset_from(base) as usize };
-            Ok(ParseStatus::Complete((count, consumed)))
+            // SAFETY: `dispatch_parse_headers` guarantees `count <= headers.len()` and
+            // initialized all `headers[..count]` slots via `SpanSink::write_header`.
+            let init = unsafe { sink.into_init(count) };
+            Ok(ParseStatus::Complete((init, consumed)))
         }
         ParseStatus::Partial => Ok(ParseStatus::Partial),
     }
 }
 
-/// Strict `\r\n` scalar header loop generic over [`HeaderSink`].
+/// Skip `':'` (with unaligned `": "` fast-path) and any leading OWS (`' '` or `'\t'`).
+///
+/// # Safety
+/// Caller must ensure `ptr < end` and `*ptr == b':'`.
+#[inline(always)]
+pub(crate) unsafe fn skip_colon_and_ows(mut ptr: *const u8, end: *const u8) -> *const u8 {
+    const COLON_SPACE: u16 = u16::from_ne_bytes(*b": ");
+    if unsafe { end.offset_from(ptr) } >= 2
+        && unsafe { (ptr as *const u16).read_unaligned() } == COLON_SPACE
+    {
+        ptr = unsafe { ptr.add(2) };
+    } else {
+        ptr = unsafe { ptr.add(1) };
+    }
+    while ptr < end {
+        let b = unsafe { *ptr };
+        if b != b' ' && b != b'\t' {
+            break;
+        }
+        ptr = unsafe { ptr.add(1) };
+    }
+    ptr
+}
+
+/// Trim trailing OWS (`' '` or `'\t'`) from `val_start..val_end`.
+///
+/// # Safety
+/// Caller must ensure `val_start <= val_end` within the same allocated object.
+#[inline(always)]
+pub(crate) unsafe fn trim_trailing_ows(val_start: *const u8, mut val_end: *const u8) -> *const u8 {
+    while val_end > val_start {
+        let prev = unsafe { *val_end.sub(1) };
+        if prev != b' ' && prev != b'\t' {
+            break;
+        }
+        val_end = unsafe { val_end.sub(1) };
+    }
+    val_end
+}
+
+/// Strictly verify and advance past `\r\n` at `ptr < end`.
+///
+/// # Safety
+/// Caller must ensure `ptr < end` within the same allocated object.
+#[inline(always)]
+pub(crate) unsafe fn consume_crlf(
+    ptr: *const u8,
+    end: *const u8,
+) -> Result<ParseStatus<*const u8>, HttpStatus> {
+    const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
+    if unsafe { end.offset_from(ptr) } >= 2
+        && unsafe { (ptr as *const u16).read_unaligned() } == CRLF
+    {
+        Ok(ParseStatus::Complete(unsafe { ptr.add(2) }))
+    } else if unsafe { *ptr } == b'\r' && unsafe { ptr.add(1) } >= end {
+        Ok(ParseStatus::Partial)
+    } else {
+        Err(HttpStatus::BadRequest)
+    }
+}
+
+/// Strict `\r\n` scalar header loop writing spans into [`SpanSink`].
 #[inline]
-unsafe fn parse_headers_scalar<'buf, S: HeaderSink<'buf>>(
+unsafe fn parse_headers_scalar(
     base: *const u8,
     mut ptr: *const u8,
     end: *const u8,
-    sink: &mut S,
+    sink: &mut SpanSink<'_>,
 ) -> Result<ParseStatus<(usize, *const u8)>, HttpStatus> {
-    const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
     let cap = sink.capacity();
     let mut count = 0usize;
 
@@ -481,16 +517,7 @@ unsafe fn parse_headers_scalar<'buf, S: HeaderSink<'buf>>(
             return Err(HttpStatus::BadRequest);
         }
         let name_end = ptr;
-        ptr = unsafe { ptr.add(1) }; // skip ':'
-
-        // Skip leading OWS
-        while ptr < end {
-            let b = unsafe { *ptr };
-            if b != b' ' && b != b'\t' {
-                break;
-            }
-            ptr = unsafe { ptr.add(1) };
-        }
+        ptr = unsafe { skip_colon_and_ows(ptr, end) };
 
         let val_start = ptr;
         while ptr < end {
@@ -507,28 +534,11 @@ unsafe fn parse_headers_scalar<'buf, S: HeaderSink<'buf>>(
             return Ok(ParseStatus::Partial);
         }
 
-        let mut val_end = ptr;
-        while val_end > val_start {
-            let prev = unsafe { *val_end.sub(1) };
-            if prev != b' ' && prev != b'\t' {
-                break;
-            }
-            val_end = unsafe { val_end.sub(1) };
-        }
-
-        // Strictly require CRLF
-        if unsafe { end.offset_from(ptr) } >= 2
-            && unsafe { (ptr as *const u16).read_unaligned() } == CRLF
-        {
-            ptr = unsafe { ptr.add(2) };
-        } else if unsafe { *ptr } == b'\r' {
-            if unsafe { ptr.add(1) } >= end {
-                return Ok(ParseStatus::Partial);
-            }
-            return Err(HttpStatus::BadRequest);
-        } else {
-            return Err(HttpStatus::BadRequest);
-        }
+        let val_end = unsafe { trim_trailing_ows(val_start, ptr) };
+        ptr = match unsafe { consume_crlf(ptr, end)? } {
+            ParseStatus::Complete(next) => next,
+            ParseStatus::Partial => return Ok(ParseStatus::Partial),
+        };
 
         if count >= cap {
             return Err(HttpStatus::RequestHeaderFieldsTooLarge);
@@ -542,9 +552,9 @@ unsafe fn parse_headers_scalar<'buf, S: HeaderSink<'buf>>(
 
 /// Core scalar request parser (fallback on non-`x86_64` and `< 16`-byte inputs).
 #[inline]
-unsafe fn parse_request_scalar<'buf, S: HeaderSink<'buf>>(
-    buf: &'buf [u8],
-    sink: &mut S,
+unsafe fn parse_request_scalar(
+    buf: &[u8],
+    sink: &mut SpanSink<'_>,
 ) -> Result<ParseStatus<ParsedHead>, HttpStatus> {
     const SLASH_SPACE: u16 = u16::from_ne_bytes(*b"/ ");
     let base = buf.as_ptr();
@@ -608,9 +618,9 @@ unsafe fn parse_request_scalar<'buf, S: HeaderSink<'buf>>(
 }
 
 #[inline(always)]
-unsafe fn dispatch_parse<'buf, S: HeaderSink<'buf>>(
-    buf: &'buf [u8],
-    sink: &mut S,
+unsafe fn dispatch_parse(
+    buf: &[u8],
+    sink: &mut SpanSink<'_>,
 ) -> Result<ParseStatus<ParsedHead>, HttpStatus> {
     #[cfg(target_arch = "x86_64")]
     {
@@ -626,6 +636,34 @@ unsafe fn dispatch_parse<'buf, S: HeaderSink<'buf>>(
         }
     }
     unsafe { parse_request_scalar(buf, sink) }
+}
+
+#[inline(always)]
+unsafe fn dispatch_parse_headers(
+    base: *const u8,
+    ptr: *const u8,
+    end: *const u8,
+    sink: &mut SpanSink<'_>,
+) -> Result<ParseStatus<(usize, *const u8)>, HttpStatus> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let rem = unsafe { end.offset_from(ptr) as usize };
+        if rem >= 32 {
+            return match cpu_tier::get() {
+                cpu_tier::AVX512 => unsafe {
+                    super::simd::parse_headers_avx512_from(base, ptr, end, sink)
+                },
+                cpu_tier::AVX2 => unsafe {
+                    super::simd::parse_headers_avx2_from(base, ptr, end, sink)
+                },
+                _ => unsafe { super::simd::parse_headers_sse2_from(base, ptr, end, sink) },
+            };
+        }
+        if rem >= 16 {
+            return unsafe { super::simd::parse_headers_sse2_from(base, ptr, end, sink) };
+        }
+    }
+    unsafe { parse_headers_scalar(base, ptr, end, sink) }
 }
 
 /// Find the end of the HTTP head (`\r\n\r\n`) starting from byte `from`, rejecting bare `\n`.
@@ -667,6 +705,27 @@ pub(crate) fn find_head_end(data: &[u8], from: usize) -> Result<Option<usize>, (
         i = lf + 1;
     }
     Ok(None)
+}
+
+/// Classify a head-parse error against raw buffered bytes up to `REQUEST_HEADER_SIZE`.
+///
+/// Returns `Ok(scan_limit)` when `data` is an incomplete head below `REQUEST_HEADER_SIZE`
+/// with no bare `\n`, or `Err(HttpStatus)` when terminal.
+#[cold]
+#[inline(never)]
+pub(crate) fn classify_head_error(data: &[u8], status: HttpStatus) -> Result<usize, HttpStatus> {
+    let scan_limit = data.len().min(REQUEST_HEADER_SIZE);
+    match find_head_end(&data[..scan_limit], 0) {
+        Err(()) => Err(HttpStatus::BadRequest),
+        Ok(None) => {
+            if data.len() >= REQUEST_HEADER_SIZE {
+                Err(HttpStatus::RequestHeaderFieldsTooLarge)
+            } else {
+                Ok(scan_limit)
+            }
+        }
+        Ok(Some(_)) => Err(status),
+    }
 }
 
 /// Parsed request head. Lives inside [`super::Conn`] and is reused for every request:
@@ -760,10 +819,7 @@ impl Head {
         if b.len() > u32::MAX as usize {
             return Err(HttpStatus::RequestHeaderFieldsTooLarge);
         }
-        let mut sink = SpanHeaderSink {
-            ptr: self.hdrs.as_mut_ptr(),
-            cap: MAX_REQUEST_HEADERS,
-        };
+        let mut sink = SpanSink::new(&mut self.hdrs);
         let parsed = match unsafe { dispatch_parse(b, &mut sink)? } {
             ParseStatus::Complete(p) => p,
             ParseStatus::Partial => return Ok(None),
@@ -887,10 +943,7 @@ impl Head {
         if b.len() > u32::MAX as usize {
             return Err(HttpStatus::RequestHeaderFieldsTooLarge);
         }
-        let mut sink = SpanHeaderSink {
-            ptr: self.hdrs.as_mut_ptr(),
-            cap: MAX_REQUEST_HEADERS,
-        };
+        let mut sink = SpanSink::new(&mut self.hdrs);
         let res = match backend {
             TestBackend::Scalar => unsafe { parse_request_scalar(b, &mut sink) },
             #[cfg(target_arch = "x86_64")]

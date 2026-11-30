@@ -2,7 +2,8 @@
 //! powered by a `HEX_LUT` + 16-hex-digit + SWAR chunk-size scanner with full
 //! RFC 9112 §7.1.1 chunk-extension and §7.1.2 trailer validation.
 
-use core::hint::assert_unchecked;
+#![forbid(unsafe_code)]
+
 use core::mem::MaybeUninit;
 
 use crate::constants::MAX_REQUEST_BODY_SIZE;
@@ -72,7 +73,6 @@ impl Dechunker {
     /// Returns `(done, new_data_len)`.
     #[inline]
     pub(crate) fn advance(&mut self, data: &mut [u8]) -> Result<(bool, usize), HttpStatus> {
-        const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
         let total = data.len();
         let mut w = self.w;
         let mut r = w;
@@ -83,10 +83,7 @@ impl Dechunker {
                     ParseStatus::Partial => break false,
                     ParseStatus::Complete((consumed, 0)) => {
                         r += consumed;
-                        if total - r >= 2
-                            && unsafe { (data.as_ptr().add(r) as *const u16).read_unaligned() }
-                                == CRLF
-                        {
+                        if data[r..].starts_with(b"\r\n") {
                             r += 2;
                             self.st = CState::Done;
                             break true;
@@ -103,11 +100,7 @@ impl Dechunker {
                         if avail >= 2 && ((avail - 2) as u64) >= chunk_len {
                             let clen = chunk_len as usize;
                             let data_end = r + clen;
-                            unsafe { assert_unchecked(data_end + 2 <= total) };
-                            if unsafe {
-                                (data.as_ptr().add(data_end) as *const u16).read_unaligned()
-                            } == CRLF
-                            {
+                            if data[data_end..].starts_with(b"\r\n") {
                                 if w != r {
                                     data.copy_within(r..data_end, w);
                                 }
@@ -134,9 +127,7 @@ impl Dechunker {
                     let new_rem = rem - take;
                     if new_rem == 0 {
                         if total - r >= 2 {
-                            if unsafe { (data.as_ptr().add(r) as *const u16).read_unaligned() }
-                                == CRLF
-                            {
+                            if data[r..].starts_with(b"\r\n") {
                                 r += 2;
                                 self.st = CState::Size;
                             } else {
@@ -170,41 +161,14 @@ impl Dechunker {
                     r += 1;
                     self.st = CState::Size;
                 }
-                CState::Trailer => {
-                    let rem = total - r;
-                    if rem == 0 {
-                        break false;
-                    }
-                    if data[r] == b'\r' {
-                        if rem < 2 {
-                            break false;
-                        }
-                        if data[r + 1] != b'\n' {
-                            return Err(HttpStatus::BadRequest);
-                        }
-                        r += 2;
+                CState::Trailer => match parse_trailer_section(&data[r..])? {
+                    ParseStatus::Complete(consumed) => {
+                        r += consumed;
                         self.st = CState::Done;
                         break true;
                     }
-                    let trailer_slice = &data[r..];
-                    let cap_slice = &trailer_slice[..trailer_slice.len().min(MAX_TRAILER)];
-                    let mut trailers =
-                        [const { MaybeUninit::<(Span, Span)>::uninit() }; MAX_TRAILER_HEADERS];
-                    match unsafe { parse_headers_only(cap_slice, &mut trailers)? } {
-                        ParseStatus::Complete((trailers_count, consumed)) => {
-                            validate_trailers(cap_slice, &trailers[..trailers_count])?;
-                            r += consumed;
-                            self.st = CState::Done;
-                            break true;
-                        }
-                        ParseStatus::Partial => {
-                            if trailer_slice.len() >= MAX_TRAILER {
-                                return Err(HttpStatus::RequestHeaderFieldsTooLarge);
-                            }
-                            break false;
-                        }
-                    }
-                }
+                    ParseStatus::Partial => break false,
+                },
                 CState::Done => break true,
             }
         };
@@ -224,8 +188,6 @@ impl Dechunker {
 #[cold]
 #[inline(never)]
 pub(crate) fn decode_chunked_slice(src: &[u8]) -> Result<Option<(Vec<u8>, usize)>, HttpStatus> {
-    const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-
     let mut pos = 0usize;
     let mut decoded_len = 0usize;
     let mut remaining_budget = MAX_REQUEST_BODY_SIZE as u64;
@@ -241,35 +203,9 @@ pub(crate) fn decode_chunked_slice(src: &[u8]) -> Result<Option<(Vec<u8>, usize)
         let data_start = pos + line_consumed;
 
         if chunk_len == 0 {
-            let trailer_slice = &src[data_start..];
-            if trailer_slice.len() >= 2
-                && unsafe { (trailer_slice.as_ptr() as *const u16).read_unaligned() } == CRLF
-            {
-                break data_start + 2;
-            }
-            if trailer_slice.is_empty() {
-                return Ok(None);
-            }
-            if trailer_slice[0] == b'\r' {
-                if trailer_slice.len() < 2 {
-                    return Ok(None);
-                }
-                return Err(HttpStatus::BadRequest);
-            }
-            let cap_slice = &trailer_slice[..trailer_slice.len().min(MAX_TRAILER)];
-            let mut trailers =
-                [const { MaybeUninit::<(Span, Span)>::uninit() }; MAX_TRAILER_HEADERS];
-            match unsafe { parse_headers_only(cap_slice, &mut trailers)? } {
-                ParseStatus::Complete((trailers_count, consumed)) => {
-                    validate_trailers(cap_slice, &trailers[..trailers_count])?;
-                    break data_start + consumed;
-                }
-                ParseStatus::Partial => {
-                    if trailer_slice.len() >= MAX_TRAILER {
-                        return Err(HttpStatus::RequestHeaderFieldsTooLarge);
-                    }
-                    return Ok(None);
-                }
+            match parse_trailer_section(&src[data_start..])? {
+                ParseStatus::Complete(consumed) => break data_start + consumed,
+                ParseStatus::Partial => return Ok(None),
             }
         }
 
@@ -288,7 +224,7 @@ pub(crate) fn decode_chunked_slice(src: &[u8]) -> Result<Option<(Vec<u8>, usize)
             return Ok(None);
         }
         let data_end = data_start + clen;
-        if unsafe { (src.as_ptr().add(data_end) as *const u16).read_unaligned() } != CRLF {
+        if !src[data_end..].starts_with(b"\r\n") {
             return Err(HttpStatus::BadRequest);
         }
 
@@ -327,97 +263,97 @@ pub(crate) fn decode_chunked_slice(src: &[u8]) -> Result<Option<(Vec<u8>, usize)
     Ok(Some((out, wire_consumed)))
 }
 
+/// Parse the trailing section immediately following a `0 [chunk-ext] \r\n` terminating chunk line.
 #[inline]
-fn validate_trailers(buf: &[u8], trailers: &[MaybeUninit<(Span, Span)>]) -> Result<(), HttpStatus> {
-    for slot in trailers {
-        let (n_span, v_span) = unsafe { slot.assume_init() };
-        if semantics::is_forbidden_trailer(n_span.of(buf))
-            || std::str::from_utf8(v_span.of(buf)).is_err()
-        {
-            return Err(HttpStatus::BadRequest);
+fn parse_trailer_section(trailer_slice: &[u8]) -> Result<ParseStatus<usize>, HttpStatus> {
+    if trailer_slice.starts_with(b"\r\n") {
+        return Ok(ParseStatus::Complete(2));
+    }
+    if trailer_slice.is_empty() {
+        return Ok(ParseStatus::Partial);
+    }
+    if trailer_slice[0] == b'\r' {
+        return if trailer_slice.len() < 2 {
+            Ok(ParseStatus::Partial)
+        } else {
+            Err(HttpStatus::BadRequest)
+        };
+    }
+
+    let cap_slice = &trailer_slice[..trailer_slice.len().min(MAX_TRAILER)];
+    let mut storage = [const { MaybeUninit::<(Span, Span)>::uninit() }; MAX_TRAILER_HEADERS];
+    match parse_headers_only(cap_slice, &mut storage)? {
+        ParseStatus::Complete((trailers, consumed)) => {
+            for &(n_span, v_span) in trailers {
+                if semantics::is_forbidden_trailer(n_span.of(cap_slice))
+                    || std::str::from_utf8(v_span.of(cap_slice)).is_err()
+                {
+                    return Err(HttpStatus::BadRequest);
+                }
+            }
+            Ok(ParseStatus::Complete(consumed))
+        }
+        ParseStatus::Partial => {
+            if trailer_slice.len() >= MAX_TRAILER {
+                Err(HttpStatus::RequestHeaderFieldsTooLarge)
+            } else {
+                Ok(ParseStatus::Partial)
+            }
         }
     }
-    Ok(())
 }
 
 /// Parses one `<1*HEXDIG> [ chunk-ext ] \r\n` chunk-size line using `HEX_LUT` and a 16-digit
 /// bound, delegating BWS / extensions / incomplete checks to [`finish_chunk_size_line`].
 #[inline]
 fn parse_chunk_size(buf: &[u8]) -> Result<ParseStatus<(usize, u64)>, HttpStatus> {
-    let len = buf.len();
-    if len == 0 {
+    let Some(&first) = buf.first() else {
         return Ok(ParseStatus::Partial);
-    }
+    };
 
-    let base = buf.as_ptr();
-    let end = unsafe { base.add(len) };
-    let mut ptr = base;
-
-    let d0 = HEX_LUT[unsafe { *ptr } as usize];
+    let d0 = HEX_LUT[first as usize];
     if d0 == 0xFF {
         return Err(HttpStatus::BadRequest);
     }
     let mut size: u64 = u64::from(d0);
-    ptr = unsafe { ptr.add(1) };
+    let mut i = 1usize;
 
-    const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-
-    let fast_end = unsafe {
-        let max_fast = base.add(16);
-        if max_fast < end { max_fast } else { end }
-    };
-
-    while ptr < fast_end {
-        let b = unsafe { *ptr };
-        let d = HEX_LUT[b as usize];
+    let fast_end = buf.len().min(16);
+    while i < fast_end {
+        let d = HEX_LUT[buf[i] as usize];
         if d < 16 {
             size = (size << 4) | u64::from(d);
-            ptr = unsafe { ptr.add(1) };
+            i += 1;
         } else {
-            let rem = unsafe { end.offset_from(ptr) as usize };
-            if rem >= 2 && unsafe { (ptr as *const u16).read_unaligned() } == CRLF {
-                let consumed = unsafe { ptr.add(2).offset_from(base) as usize };
-                return Ok(ParseStatus::Complete((consumed, size)));
+            if buf[i..].starts_with(b"\r\n") {
+                return Ok(ParseStatus::Complete((i + 2, size)));
             }
-            return unsafe { finish_chunk_size_line(base, ptr, end, size) };
+            return finish_chunk_size_line(buf, i, size);
         }
     }
 
-    if ptr == end {
+    if i == buf.len() {
         return Ok(ParseStatus::Partial);
     }
 
-    let rem = unsafe { end.offset_from(ptr) as usize };
-    if rem >= 2 && unsafe { (ptr as *const u16).read_unaligned() } == CRLF {
-        let consumed = unsafe { ptr.add(2).offset_from(base) as usize };
-        return Ok(ParseStatus::Complete((consumed, size)));
+    if buf[i..].starts_with(b"\r\n") {
+        return Ok(ParseStatus::Complete((i + 2, size)));
     }
-    unsafe { finish_chunk_size_line(base, ptr, end, size) }
+    finish_chunk_size_line(buf, i, size)
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn finish_chunk_size_line(
-    base: *const u8,
-    mut ptr: *const u8,
-    end: *const u8,
+fn finish_chunk_size_line(
+    buf: &[u8],
+    mut i: usize,
     size: u64,
 ) -> Result<ParseStatus<(usize, u64)>, HttpStatus> {
-    const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
-
-    let max_end = {
-        let rem_total = unsafe { end.offset_from(base) as usize };
-        if rem_total > MAX_CHUNK_LINE {
-            unsafe { base.add(MAX_CHUNK_LINE) }
-        } else {
-            end
-        }
-    };
-
-    let mut b = unsafe { *ptr };
+    let max_end = buf.len().min(MAX_CHUNK_LINE);
+    let mut b = buf[i];
 
     // A 17th hex digit exceeds 64 bits (413 on non-zero overflow, 400 on leading-zero DoS).
-    if unsafe { ptr.offset_from(base) } == 16 && HEX_LUT[b as usize] < 16 {
+    if i == 16 && HEX_LUT[b as usize] < 16 {
         return Err(if size > 0 {
             HttpStatus::PayloadTooLarge
         } else {
@@ -427,16 +363,16 @@ unsafe fn finish_chunk_size_line(
 
     // Optional BWS before `;` or `\r\n`
     if b == b' ' || b == b'\t' {
-        ptr = unsafe { ptr.add(1) };
-        while ptr < max_end {
-            b = unsafe { *ptr };
+        i += 1;
+        while i < max_end {
+            b = buf[i];
             if b != b' ' && b != b'\t' {
                 break;
             }
-            ptr = unsafe { ptr.add(1) };
+            i += 1;
         }
-        if ptr == max_end {
-            return if max_end < end {
+        if i == max_end {
+            return if max_end < buf.len() {
                 Err(HttpStatus::BadRequest)
             } else {
                 Ok(ParseStatus::Partial)
@@ -446,69 +382,64 @@ unsafe fn finish_chunk_size_line(
 
     // Optional chunk-extension starting with ';'
     if b == b';' {
-        let ext_start = ptr;
-        ptr = unsafe { ptr.add(1) };
+        let ext_start = i;
+        i += 1;
 
-        #[cfg(target_endian = "little")]
-        {
-            const CR_BROADCAST: u64 = 0x0D0D_0D0D_0D0D_0D0D;
-            const LF_BROADCAST: u64 = 0x0A0A_0A0A_0A0A_0A0A;
-            while unsafe { max_end.offset_from(ptr) } >= 8 {
-                let word = unsafe { (ptr as *const u64).read_unaligned() };
-                let x = word ^ CR_BROADCAST;
-                let has_cr = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
-                let xl = word ^ LF_BROADCAST;
-                let has_lf = xl.wrapping_sub(0x0101_0101_0101_0101) & !xl & 0x8080_8080_8080_8080;
-                if has_cr != 0 {
-                    let cr_pos = (has_cr.trailing_zeros() >> 3) as usize;
-                    if has_lf != 0 && ((has_lf.trailing_zeros() >> 3) as usize) < cr_pos {
-                        return Err(HttpStatus::BadRequest);
-                    }
-                    ptr = unsafe { ptr.add(cr_pos) };
-                    break;
-                }
-                if has_lf != 0 {
+        const CR_BROADCAST: u64 = 0x0D0D_0D0D_0D0D_0D0D;
+        const LF_BROADCAST: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+        let (chunks, _) = buf[i..max_end].as_chunks::<8>();
+        for chunk in chunks {
+            let word = u64::from_le_bytes(*chunk);
+            let x = word ^ CR_BROADCAST;
+            let has_cr = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+            let xl = word ^ LF_BROADCAST;
+            let has_lf = xl.wrapping_sub(0x0101_0101_0101_0101) & !xl & 0x8080_8080_8080_8080;
+            if has_cr != 0 {
+                let cr_pos = (has_cr.trailing_zeros() >> 3) as usize;
+                if has_lf != 0 && ((has_lf.trailing_zeros() >> 3) as usize) < cr_pos {
                     return Err(HttpStatus::BadRequest);
                 }
-                ptr = unsafe { ptr.add(8) };
+                i += cr_pos;
+                break;
             }
+            if has_lf != 0 {
+                return Err(HttpStatus::BadRequest);
+            }
+            i += 8;
         }
 
-        while ptr < max_end {
-            b = unsafe { *ptr };
+        while i < max_end {
+            b = buf[i];
             if b == b'\r' {
                 break;
             }
             if b == b'\n' {
                 return Err(HttpStatus::BadRequest);
             }
-            ptr = unsafe { ptr.add(1) };
+            i += 1;
         }
-        if ptr == max_end {
-            return if max_end < end {
+        if i == max_end {
+            return if max_end < buf.len() {
                 Err(HttpStatus::BadRequest)
             } else {
                 Ok(ParseStatus::Partial)
             };
         }
 
-        let ext =
-            unsafe { core::slice::from_raw_parts(ext_start, ptr.offset_from(ext_start) as usize) };
-        validate_chunk_extensions(ext)?;
-        b = unsafe { *ptr };
+        validate_chunk_extensions(&buf[ext_start..i])?;
+        b = buf[i];
     }
 
     if b == b'\r' {
-        let rem = unsafe { end.offset_from(ptr) as usize };
+        let rem = buf.len() - i;
         if rem < 2 {
             return Ok(ParseStatus::Partial);
         }
-        if unsafe { ptr.add(2).offset_from(base) as usize } > MAX_CHUNK_LINE {
+        if i + 2 > MAX_CHUNK_LINE {
             return Err(HttpStatus::BadRequest);
         }
-        if unsafe { (ptr as *const u16).read_unaligned() } == CRLF {
-            let consumed = unsafe { ptr.add(2).offset_from(base) as usize };
-            return Ok(ParseStatus::Complete((consumed, size)));
+        if buf[i..].starts_with(b"\r\n") {
+            return Ok(ParseStatus::Complete((i + 2, size)));
         }
         return Err(HttpStatus::BadRequest);
     }

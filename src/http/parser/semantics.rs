@@ -1,5 +1,38 @@
-//! Protocol-independent RFC 9110 / RFC 9112 byte tables and semantic validators
-//! shared across HTTP/1.x, HTTP/2, and HTTP/3 parsers.
+//! RFC 9110 / RFC 9112 byte lookup tables and semantic validators.
+
+/// RFC 9110 §5.6.2 `tchar` lookup table (1 = valid tchar, 0 = invalid).
+pub(crate) const TOKEN_MAP: [u8; 256] = const {
+    let mut map = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
+                | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+        ) {
+            map[i] = 1;
+        }
+        i += 1;
+    }
+    map
+};
+
+/// Returns `true` if `bytes` is a non-empty RFC 9110 `token` (`1*tchar`).
+#[inline]
+pub(crate) const fn is_valid_token(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if TOKEN_MAP[bytes[i] as usize] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// 256-entry lookup table for visible US-ASCII bytes permitted in wire `request-target` (no `#`).
 const URI_BYTE_LUT: [bool; 256] = {
