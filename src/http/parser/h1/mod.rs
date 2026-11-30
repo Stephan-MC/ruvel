@@ -461,6 +461,13 @@ mod tests {
         assert_eq!(req.as_request().body(), b"hello");
         assert_eq!(consumed, quoted_ext.len());
 
+        let bws_before_ext = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5 ;ext=1 ;flag\r\nhello\r\n0\r\n\r\n";
+        let Status::Complete(req, consumed) = parse_slice(bws_before_ext).unwrap() else {
+            panic!("expected complete");
+        };
+        assert_eq!(req.as_request().body(), b"hello");
+        assert_eq!(consumed, bws_before_ext.len());
+
         // > 16 chunks exercises span cache spill path in slice decoder
         let mut many = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
         for _ in 0..20 {
@@ -473,7 +480,7 @@ mod tests {
         assert_eq!(many_req.as_request().body(), &[b'x'; 20]);
         assert_eq!(many_consumed, many.len());
 
-        // Malformed chunk extensions & forbidden trailers -> 400
+        // Malformed chunk extensions, invalid chunk-size whitespace & forbidden trailers -> 400
         for bad in [
             &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n"
                 [..],
@@ -483,6 +490,13 @@ mod tests {
             &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;\r\nhello\r\n0\r\n\r\n"[..],
             &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\r\nhello\r\n0\r\n\r\n"[..],
             &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;bad name=1\r\nhello\r\n0\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\t\r\nhello\r\n0\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0 \r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n 5\r\nhello\r\n0\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1 \r\nhello\r\n0\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=\"1\" \r\nhello\r\n0\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;flag \r\nhello\r\n0\r\n\r\n"[..],
             &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nAuthorization: Bearer x\r\n\r\n"[..],
             &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nCookie: a=1\r\n\r\n"[..],
             &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Type: text/plain\r\n\r\n"[..],
@@ -491,6 +505,12 @@ mod tests {
             assert_eq!(
                 status(bad),
                 Some(400),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+            assert_eq!(
+                parse_slice(bad).err(),
+                Some(HttpStatus::BadRequest),
                 "{}",
                 String::from_utf8_lossy(bad)
             );

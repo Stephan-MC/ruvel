@@ -361,7 +361,7 @@ fn finish_chunk_size_line(
         });
     }
 
-    // Optional BWS before `;` or `\r\n`
+    // Optional BWS is permitted by RFC 9112 §7.1.1 only before `;`, never directly before `\r\n`.
     if b == b' ' || b == b'\t' {
         i += 1;
         while i < max_end {
@@ -377,6 +377,9 @@ fn finish_chunk_size_line(
             } else {
                 Ok(ParseStatus::Partial)
             };
+        }
+        if b != b';' {
+            return Err(HttpStatus::BadRequest);
         }
     }
 
@@ -458,11 +461,16 @@ fn validate_chunk_extensions(ext: &[u8]) -> Result<(), HttpStatus> {
     let n = ext.len();
 
     while i < n {
+        let bws_start = i;
         while i < n && (ext[i] == b' ' || ext[i] == b'\t') {
             i += 1;
         }
         if i == n {
-            break;
+            return if i > bws_start {
+                Err(HttpStatus::BadRequest)
+            } else {
+                Ok(())
+            };
         }
         if ext[i] != b';' {
             return Err(HttpStatus::BadRequest);
