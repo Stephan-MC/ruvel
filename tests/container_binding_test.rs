@@ -1,6 +1,6 @@
 use ruvel::container::Container;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct Service {
     id: usize,
@@ -94,4 +94,35 @@ fn test_before_and_after_resolving() {
     assert!(before_called.load(Ordering::SeqCst));
     assert!(after_called.load(Ordering::SeqCst));
     assert_eq!(after_val.load(Ordering::SeqCst), 100);
+}
+
+#[test]
+fn test_make_alias_type_mismatch_short_circuits_before_factory() {
+    let container = Container::new();
+    let built = Arc::new(AtomicUsize::new(0));
+    let built_clone = Arc::clone(&built);
+
+    container.singleton(move |_| {
+        built_clone.fetch_add(1, Ordering::SeqCst);
+        Service { id: 7 }
+    });
+    container.alias::<Service>("svc");
+
+    let err = container.make_alias::<String>("svc").unwrap_err();
+    assert!(err.contains("does not match"));
+    assert_eq!(built.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn test_circular_dependency_returns_error_instead_of_deadlock() {
+    let container = Container::new();
+    container.singleton(|c| {
+        match c.make::<Service>() {
+            Err(err) => assert!(err.contains("Circular")),
+            Ok(_) => panic!("expected circular dependency error"),
+        }
+        Service { id: 1 }
+    });
+    let svc = container.make::<Service>().unwrap();
+    assert_eq!(svc.id, 1);
 }

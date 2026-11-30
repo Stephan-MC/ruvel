@@ -6,7 +6,6 @@ pub(crate) type PendingRouteCallback = Box<dyn FnOnce(&mut PendingRouteRegistrar
 /// Laravel-style routing configuration builder.
 ///
 /// Passed as a mutable reference to the `with_routing` closure on [`ApplicationBuilder`](crate::configuration::ApplicationBuilder).
-#[derive(Default)]
 pub struct Routing {
     using: Vec<RouterCallback>,
     web: Vec<RouterCallback>,
@@ -16,6 +15,12 @@ pub struct Routing {
     health: Option<String>,
     api_prefix: String,
     then: Vec<RouterCallback>,
+}
+
+impl Default for Routing {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Routing {

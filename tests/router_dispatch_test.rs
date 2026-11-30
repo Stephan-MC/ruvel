@@ -226,15 +226,57 @@ async fn test_root_and_trailing_slash_variants() {
             .body,
         b"pong"
     );
-    // Double internal slash must not match
+    // Double internal slash and repeated leading/trailing slashes must not match
+    for bad_path in ["/ping//extra", "///", "//ping", "/ping//"] {
+        assert_eq!(
+            router
+                .dispatch(Request::new(Method::Get, bad_path))
+                .await
+                .status
+                .code(),
+            404,
+            "path={bad_path}"
+        );
+    }
+
+    // Asterisk-form `*` stays distinct from origin-form `/*`
+    router.options("*", |_req| async { "star-options" });
+    router.get("/*", |_req| async { "slash-star-get" });
+
     assert_eq!(
         router
-            .dispatch(Request::new(Method::Get, "/ping//extra"))
+            .dispatch(Request::new(Method::Options, "*"))
+            .await
+            .body,
+        b"star-options"
+    );
+    assert_eq!(
+        router
+            .dispatch(Request::new(Method::Options, "/*"))
             .await
             .status
             .code(),
-        404
+        405
     );
+    assert_eq!(
+        router.dispatch(Request::new(Method::Get, "/*")).await.body,
+        b"slash-star-get"
+    );
+    assert_eq!(
+        router
+            .dispatch(Request::new(Method::Get, "*"))
+            .await
+            .status
+            .code(),
+        405
+    );
+}
+
+#[test]
+#[should_panic(expected = "Invalid route parameter segment")]
+fn test_malformed_param_segment_panics_at_registration() {
+    let mut router = Router::new();
+    router.get("/items/{a}-{b}", |_req| async { "bad" });
 }
 
 #[test]
@@ -284,7 +326,6 @@ async fn test_head_options_trace_and_connect_routes() {
         format!("options:{}", req.param("resource").unwrap_or(""))
     });
     router.trace("/echo", |_req| async { "trace:static" });
-    router.connect("example.com:443", |_req| async { "connect:tunnel" });
 
     // HEAD does not implicitly fall back to GET; path exists for GET -> 405 + Allow: GET
     let head_miss = router
@@ -306,10 +347,4 @@ async fn test_head_options_trace_and_connect_routes() {
     let trace_hit = router.dispatch(Request::new(Method::Trace, "/echo")).await;
     assert_eq!(trace_hit.status.code(), 200);
     assert_eq!(trace_hit.body, b"trace:static");
-
-    let connect_hit = router
-        .dispatch(Request::new(Method::Connect, "example.com:443"))
-        .await;
-    assert_eq!(connect_hit.status.code(), 200);
-    assert_eq!(connect_hit.body, b"connect:tunnel");
 }

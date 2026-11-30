@@ -1,5 +1,5 @@
 use std::any::TypeId;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::http::Middleware as HttpMiddleware;
@@ -20,18 +20,14 @@ impl Layer {
 
 /// Laravel-style middleware configuration.
 ///
-/// Global middleware run on every request, from the outside in:
-/// `prepend`s, then the base stack, then `append`s. `remove` and `replace`
-/// apply to that global stack. Groups and aliases are attached to routes.
+/// Global middleware run on every request from front to back. Operations
+/// (`append`, `prepend`, `remove`, `replace`) apply immediately in call order.
+/// Groups and aliases are attached to routes.
 #[derive(Default)]
 pub struct Middleware {
-    global: Vec<Layer>,
+    global: VecDeque<Layer>,
     groups: HashMap<String, Vec<Arc<dyn HttpMiddleware>>>,
     aliases: HashMap<String, Arc<dyn HttpMiddleware>>,
-    appends: Vec<Layer>,
-    prepends: Vec<Layer>,
-    removals: Vec<TypeId>,
-    replacements: Vec<(TypeId, Layer)>,
 }
 
 /// Middleware installed on the router.
@@ -48,7 +44,7 @@ impl Middleware {
 
     /// Add middleware to the end of the global stack.
     pub fn append(&mut self, middleware: impl HttpMiddleware + 'static) -> &mut Self {
-        self.appends.push(Layer::new(middleware));
+        self.global.push_back(Layer::new(middleware));
         self
     }
 
@@ -56,13 +52,14 @@ impl Middleware {
     ///
     /// The most recently prepended layer runs first.
     pub fn prepend(&mut self, middleware: impl HttpMiddleware + 'static) -> &mut Self {
-        self.prepends.insert(0, Layer::new(middleware));
+        self.global.push_front(Layer::new(middleware));
         self
     }
 
     /// Drop every global layer of type `T`.
     pub fn remove<T: HttpMiddleware + 'static>(&mut self) -> &mut Self {
-        self.removals.push(TypeId::of::<T>());
+        let target = TypeId::of::<T>();
+        self.global.retain(|layer| layer.id != target);
         self
     }
 
@@ -72,8 +69,15 @@ impl Middleware {
         T: HttpMiddleware + 'static,
         R: HttpMiddleware + 'static,
     {
-        self.replacements
-            .push((TypeId::of::<T>(), Layer::new(middleware)));
+        let target = TypeId::of::<T>();
+        let replacement_id = TypeId::of::<R>();
+        let replacement: Arc<dyn HttpMiddleware> = Arc::new(middleware);
+        for layer in &mut self.global {
+            if layer.id == target {
+                layer.id = replacement_id;
+                layer.middleware = Arc::clone(&replacement);
+            }
+        }
         self
     }
 
@@ -90,28 +94,12 @@ impl Middleware {
     }
 
     pub(crate) fn resolve(self) -> ResolvedMiddleware {
-        let mut stack = self.prepends;
-        stack.extend(self.global);
-        stack.extend(self.appends);
-
-        stack.retain(|layer| !self.removals.contains(&layer.id));
-
-        for layer in &mut stack {
-            if let Some((_, replacement)) = self
-                .replacements
-                .iter()
-                .rev()
-                .find(|(id, _)| *id == layer.id)
-            {
-                *layer = Layer {
-                    id: replacement.id,
-                    middleware: Arc::clone(&replacement.middleware),
-                };
-            }
-        }
-
         ResolvedMiddleware {
-            global: stack.into_iter().map(|layer| layer.middleware).collect(),
+            global: self
+                .global
+                .into_iter()
+                .map(|layer| layer.middleware)
+                .collect(),
             groups: self.groups,
             aliases: self.aliases,
         }

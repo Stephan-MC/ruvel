@@ -8,6 +8,13 @@ pub enum MiddlewareItem {
     Instance(Arc<dyn Middleware>),
 }
 
+/// Ordered middleware operation applied when compiling a route or group's pipeline.
+#[derive(Clone)]
+pub(crate) enum MiddlewareOp {
+    Add(MiddlewareItem),
+    Remove(MiddlewareItem),
+}
+
 /// Trait implemented by types that can provide one or more route middleware
 /// items (alias names, direct middleware instances, or collections of them).
 pub trait IntoMiddleware {
@@ -82,8 +89,15 @@ impl IntoMiddleware for Vec<String> {
     }
 }
 
-// Arc<M> for any M: Middleware + 'static
+// Arc<M> for any sized M: Middleware + 'static
 impl<M: Middleware + 'static> IntoMiddleware for Arc<M> {
+    fn into_middleware_items(self) -> Vec<MiddlewareItem> {
+        vec![MiddlewareItem::Instance(self)]
+    }
+}
+
+// Direct erased Arc<dyn Middleware>
+impl IntoMiddleware for Arc<dyn Middleware> {
     fn into_middleware_items(self) -> Vec<MiddlewareItem> {
         vec![MiddlewareItem::Instance(self)]
     }

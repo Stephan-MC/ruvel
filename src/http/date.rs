@@ -2,28 +2,27 @@
 //!
 //! Uses a hybrid architecture:
 //! - When at least one `Application::serve` instance is running (`ACTIVE_TICKERS > 0`), a
-//!   whole-second-aligned Tokio background task refreshes an `ArcSwap<[u8; 37]>` so request
-//!   serialization reads the formatted `Date` header line wait-free with zero syscalls.
+//!   whole-second-aligned Tokio background task updates `SHARED_SECS` (`AtomicU64`) once per second
+//!   so request serialization reads the current second with a single relaxed atomic load (zero
+//!   syscalls, zero heap allocations) and formats into a thread-local 37-byte buffer at most once
+//!   per second per worker thread.
 //! - Outside `Application::serve` (e.g. unit tests or standalone `Response::to_bytes()`), falls
-//!   back to a thread-local cache refreshed at most once per second.
+//!   back to querying `SystemTime` and caching in the same thread-local buffer.
 
 use std::cell::Cell;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use arc_swap::ArcSwap;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
 /// Exact wire byte length of `"Date: Www, DD Mmm YYYY HH:MM:SS GMT\r\n"`.
-pub(crate) const DATE_HEADER_LEN: usize = 37;
+const DATE_HEADER_LEN: usize = 37;
 
 /// Preformatted IMF-fixdate HTTP header line including trailing `\r\n`.
 pub(crate) type DateHeaderLine = [u8; DATE_HEADER_LEN];
 
-static SHARED_DATE: OnceLock<ArcSwap<DateHeaderLine>> = OnceLock::new();
-static LAST_SHARED_SECS: AtomicU64 = AtomicU64::new(u64::MAX);
+static SHARED_SECS: AtomicU64 = AtomicU64::new(u64::MAX);
 static ACTIVE_TICKERS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -53,13 +52,19 @@ fn unix_timestamp_secs() -> u64 {
 }
 
 fn refresh_shared(secs: u64) {
-    let cache = SHARED_DATE.get_or_init(|| ArcSwap::from_pointee(format_date_header(secs)));
-    if LAST_SHARED_SECS.swap(secs, Ordering::AcqRel) != secs {
-        cache.store(std::sync::Arc::new(format_date_header(secs)));
+    let mut cur = SHARED_SECS.load(Ordering::Relaxed);
+    loop {
+        if cur != u64::MAX && cur >= secs {
+            return;
+        }
+        match SHARED_SECS.compare_exchange_weak(cur, secs, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(next) => cur = next,
+        }
     }
 }
 
-/// Starts a background whole-second-aligned Tokio task keeping the shared `Date` cache current.
+/// Starts a background whole-second-aligned Tokio task keeping the shared `Date` clock current.
 ///
 /// The task is aborted and `ACTIVE_TICKERS` is decremented when the returned guard drops.
 pub(crate) fn start_server_ticker() -> DateTickerGuard {
@@ -83,27 +88,28 @@ pub(crate) fn start_server_ticker() -> DateTickerGuard {
     DateTickerGuard { handle }
 }
 
+/// Returns the cached wall-clock Unix second when a server ticker is active using a single
+/// relaxed atomic load (zero syscalls). Returns `None` outside `Application::serve`.
+#[inline]
+pub(crate) fn cached_secs() -> Option<u64> {
+    if ACTIVE_TICKERS.load(Ordering::Relaxed) > 0 {
+        let s = SHARED_SECS.load(Ordering::Relaxed);
+        if s != u64::MAX {
+            return Some(s);
+        }
+    }
+    None
+}
+
 /// Passes the current formatted `Date` header line (`"Date: ... GMT\r\n"`) to `f`.
 #[inline]
 pub(crate) fn with_current_date_header<R>(f: impl FnOnce(&DateHeaderLine) -> R) -> R {
-    if ACTIVE_TICKERS.load(Ordering::Acquire) > 0
-        && let Some(cache) = SHARED_DATE.get()
-    {
-        let guard = cache.load();
-        return f(&guard);
-    }
-    with_thread_local_date_header(f)
-}
-
-#[cold]
-#[inline(never)]
-fn with_thread_local_date_header<R>(f: impl FnOnce(&DateHeaderLine) -> R) -> R {
-    let now = unix_timestamp_secs();
+    let secs = cached_secs().unwrap_or_else(unix_timestamp_secs);
     TL_DATE.with(|cell| {
         let (cached_secs, mut line) = cell.get();
-        if cached_secs != now {
-            line = format_date_header(now);
-            cell.set((now, line));
+        if cached_secs != secs {
+            line = format_date_header(secs);
+            cell.set((secs, line));
         }
         f(&line)
     })
@@ -116,7 +122,7 @@ fn write_two_digits(dst: &mut [u8], offset: usize, val: u8) {
 }
 
 /// Formats a UTC Unix timestamp into an RFC 9110 §5.6.7 IMF-fixdate header line.
-pub(crate) fn format_date_header(unix_secs: u64) -> DateHeaderLine {
+fn format_date_header(unix_secs: u64) -> DateHeaderLine {
     const WEEKDAYS: [[u8; 3]; 7] = [
         *b"Sun", *b"Mon", *b"Tue", *b"Wed", *b"Thu", *b"Fri", *b"Sat",
     ];

@@ -336,19 +336,140 @@ async fn test_route_registrar_attribute_first_and_group_middleware() {
 
     let kernel = app.make::<ruvel::http::Kernel>().unwrap();
 
-    let res = kernel
+    // Missing or mismatched Host header must NOT match domain-scoped routes.
+    let no_host = kernel
         .handle(Request::new(Method::Get, "/admin/users/42"))
         .await;
+    assert_eq!(no_host.status.code(), 404);
+
+    let mut wrong_host_req = Request::new(Method::Get, "/admin/users/42");
+    wrong_host_req.headers.set("Host", "other.example.com");
+    let wrong_host = kernel.handle(wrong_host_req).await;
+    assert_eq!(wrong_host.status.code(), 404);
+
+    // Matching Host (including port & mixed case) matches the domain-scoped route.
+    let mut admin_get = Request::new(Method::Get, "/admin/users/42");
+    admin_get.headers.set("Host", "ADMIN.EXAMPLE.COM:8080");
+    let res = kernel.handle(admin_get).await;
     assert_eq!(res.body, b"user:42");
     assert_eq!(res.headers.get("X-Auth"), Some("ok"));
     assert_eq!(res.headers.get("X-Audit"), None);
 
-    let res_post = kernel
-        .handle(Request::new(Method::Post, "/admin/v1/posts/hello"))
-        .await;
+    let mut admin_post = Request::new(Method::Post, "/admin/v1/posts/hello");
+    admin_post.headers.set("Host", "admin.example.com");
+    let res_post = kernel.handle(admin_post).await;
     assert_eq!(res_post.body, b"created");
     assert_eq!(res_post.headers.get("X-Auth"), Some("ok"));
     assert_eq!(res_post.headers.get("X-Audit"), Some("logged"));
+}
+
+#[tokio::test]
+async fn test_domain_isolation_and_multiple_with_middleware_and_providers() {
+    use ruvel::container::Container;
+    use ruvel::support::ServiceProvider;
+
+    struct UserProviderA;
+    impl ServiceProvider for UserProviderA {
+        fn register(&self, container: &mut Container) {
+            // Base providers (including Router) must already be registered before user providers.
+            assert!(container.make::<ruvel::routing::Router>().is_ok());
+            container.instance("from-user-provider-a".to_string());
+        }
+    }
+
+    let shared_mw: Arc<dyn Middleware> = Arc::new(HeaderMiddleware {
+        key: "X-Shared",
+        val: "yes",
+    });
+    let shared_for_group = Arc::clone(&shared_mw);
+    let shared_for_exclude = Arc::clone(&shared_mw);
+
+    let app = Application::configure("")
+        .with_providers(vec![Box::new(UserProviderA)])
+        .with_middleware(|m| {
+            m.alias(
+                "first",
+                HeaderMiddleware {
+                    key: "X-First",
+                    val: "1",
+                },
+            );
+            m.group("api_shared", vec![shared_for_group]);
+        })
+        .with_middleware(|m| {
+            // Second with_middleware call must accumulate rather than overwrite the first.
+            m.alias(
+                "second",
+                HeaderMiddleware {
+                    key: "X-Second",
+                    val: "2",
+                },
+            );
+        })
+        .with_routing(|routing| {
+            routing.web(move |router| {
+                router
+                    .domain("a.example.com")
+                    .get("/info", |_req| async { "domain-a" })
+                    .middleware(["first", "second"]);
+                router
+                    .domain("b.example.com")
+                    .get("/info", |_req| async { "domain-b" });
+                router
+                    .get("/no-shared", |_req| async { "ok" })
+                    .middleware("api_shared")
+                    .without_middleware(shared_for_exclude);
+            });
+        })
+        .create();
+
+    assert_eq!(
+        app.make::<String>().unwrap().as_str(),
+        "from-user-provider-a"
+    );
+
+    let kernel = app.make::<ruvel::http::Kernel>().unwrap();
+
+    let mut req_a = Request::new(Method::Get, "/info");
+    req_a.headers.set("Host", "a.example.com");
+    let res_a = kernel.handle(req_a).await;
+    assert_eq!(res_a.body, b"domain-a");
+    assert_eq!(res_a.headers.get("X-First"), Some("1"));
+    assert_eq!(res_a.headers.get("X-Second"), Some("2"));
+
+    let mut req_b = Request::new(Method::Get, "/info");
+    req_b.headers.set("Host", "b.example.com");
+    let res_b = kernel.handle(req_b).await;
+    assert_eq!(res_b.body, b"domain-b");
+    assert_eq!(res_b.headers.get("X-First"), None);
+
+    // Excluding an Arc<dyn Middleware> instance removes it even when inherited from a group.
+    let res_ex = kernel.handle(Request::new(Method::Get, "/no-shared")).await;
+    assert_eq!(res_ex.body, b"ok");
+    assert_eq!(res_ex.headers.get("X-Shared"), None);
+}
+
+#[test]
+#[should_panic(expected = "Invalid route domain")]
+fn test_invalid_route_domain_rejects_scheme_or_port() {
+    let mut router = ruvel::routing::Router::new();
+    router
+        .domain("https://example.com:8080")
+        .get("/", |_req| async { "bad" });
+}
+
+#[test]
+#[should_panic(expected = "Invalid route domain")]
+fn test_invalid_route_domain_rejects_single_label() {
+    let mut router = ruvel::routing::Router::new();
+    router.domain("localhost").get("/", |_req| async { "bad" });
+}
+
+#[test]
+#[should_panic(expected = "Invalid route domain")]
+fn test_invalid_route_domain_rejects_ipv4() {
+    let mut router = ruvel::routing::Router::new();
+    router.domain("127.0.0.1").get("/", |_req| async { "bad" });
 }
 
 #[tokio::test]

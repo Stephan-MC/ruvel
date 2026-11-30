@@ -144,10 +144,7 @@ fn test_request_parse_rejects_invalid_framing_and_accepts_chunked_and_identity()
     );
 
     let identity = b"GET /ok HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity\r\n\r\n";
-    assert!(matches!(
-        Request::capture(identity).unwrap(),
-        ParseStatus::Complete(_, _)
-    ));
+    assert_eq!(Request::capture(identity).err(), Some(Status::BadRequest));
 
     let empty_chunked =
         b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
@@ -353,12 +350,6 @@ fn test_request_parse_head_options_trace_and_connect_methods() {
             "/debug",
             "TRACE",
         ),
-        (
-            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
-            Method::Connect,
-            "example.com:443",
-            "CONNECT",
-        ),
     ];
 
     for (raw, expected_method, expected_path, expected_display) in cases {
@@ -374,6 +365,14 @@ fn test_request_parse_head_options_trace_and_connect_methods() {
         );
         assert_eq!(req.path, expected_path);
     }
+
+    // CONNECT is not supported by this server -> 405 Method Not Allowed
+    assert_eq!(
+        Request::capture(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .err(),
+        Some(Status::MethodNotAllowed)
+    );
+    assert_eq!(Method::try_from("CONNECT"), Err(Status::MethodNotAllowed));
 
     // Valid RFC 9110 tokens that are not supported methods -> 501
     for unknown in ["PURGE", "get", "BREW", &"A".repeat(24)] {
@@ -1183,6 +1182,22 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
         assert!(text.contains("Allow: OPTIONS\r\n"), "{text:?}");
     }
 
+    // CONNECT authority-form returns 405 advertising the 8 supported server methods (not just OPTIONS).
+    let connect_405 = send_expect_status(
+        addr,
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+        "HTTP/1.1 405 Method Not Allowed\r\n",
+    )
+    .await;
+    assert!(
+        connect_405.contains("Connection: close\r\n"),
+        "{connect_405:?}"
+    );
+    assert!(
+        connect_405.contains("Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE\r\n"),
+        "{connect_405:?}"
+    );
+
     // Oversized request-line inputs return RFC-specific statuses (501 / 400 / 414), never 431.
     let mut huge_method = vec![b'A'; 100 * 1024];
     huge_method.extend_from_slice(b" /spec HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -1535,4 +1550,62 @@ async fn test_tcp_server_emits_imf_fixdate_date_header() {
     }
 
     server.abort();
+}
+
+#[test]
+fn test_response_rfc_serialization_rules_and_absolute_form_host() {
+    // 204 No Content omits default Content-Type and Content-Length
+    let r204 = Response::new(Status::NoContent).to_bytes();
+    let s204 = String::from_utf8(r204).unwrap();
+    assert!(s204.starts_with("HTTP/1.1 204 No Content\r\n"));
+    assert!(!s204.contains("Content-Type:"));
+    assert!(!s204.contains("Content-Length:"));
+
+    // 205 Reset Content suppresses body, omits default Content-Type, emits Content-Length: 0
+    let r205 = Response::new(Status::ResetContent)
+        .body(b"ignored".to_vec())
+        .to_bytes();
+    let s205 = String::from_utf8(r205).unwrap();
+    assert!(s205.starts_with("HTTP/1.1 205 Reset Content\r\n"));
+    assert!(!s205.contains("Content-Type:"));
+    assert!(s205.contains("Content-Length: 0\r\n"));
+    assert!(s205.ends_with("\r\n\r\n"));
+
+    // 304 Not Modified omits default Content-Type and does not invent Content-Length: 0
+    let r304 = Response::new(Status::NotModified).to_bytes();
+    let s304 = String::from_utf8(r304).unwrap();
+    assert!(s304.starts_with("HTTP/1.1 304 Not Modified\r\n"));
+    assert!(!s304.contains("Content-Type:"));
+    assert!(!s304.contains("Content-Length:"));
+
+    // User Transfer-Encoding and CRLF-injecting header values are skipped
+    let safe = Response::new(Status::Ok)
+        .header("Transfer-Encoding", "chunked")
+        .header("X-Bad", "ok\r\nEvil: 1")
+        .header("X-Good", "yes")
+        .body(b"hi".to_vec())
+        .to_bytes();
+    let ssafe = String::from_utf8(safe).unwrap();
+    assert!(!ssafe.contains("Transfer-Encoding:"));
+    assert!(!ssafe.contains("Evil:"));
+    assert!(!ssafe.contains("X-Bad:"));
+    assert!(ssafe.contains("X-Good: yes\r\n"));
+    assert!(ssafe.contains("Content-Length: 2\r\n"));
+
+    // absolute-form authority overrides Host on Request
+    let (req, _) = capture_complete(
+        b"GET http://authority.example.com:8080/items HTTP/1.1\r\nHost: stale.example.com\r\n\r\n",
+    );
+    assert_eq!(req.header("Host"), Some("authority.example.com:8080"));
+    assert_eq!(req.path, "/items");
+
+    // Version::from maps HTTP/2.0 to Version::Http2
+    assert_eq!(
+        ruvel::http::Version::from("HTTP/2.0"),
+        ruvel::http::Version::Http2
+    );
+    assert_eq!(
+        ruvel::http::Version::from("HTTP/2"),
+        ruvel::http::Version::Http2
+    );
 }

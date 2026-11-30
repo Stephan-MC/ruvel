@@ -5,7 +5,7 @@ use std::borrow::Cow;
 ///
 /// Any type implementing `Responsable` can be returned directly from a route handler.
 /// When returning string types (`&'static str`, `String`, etc.), a `200 OK`
-/// status code is automatically assigned with `Content-Type: text/plain`.
+/// status code is automatically assigned with `Content-Type: text/html; charset=utf-8`.
 pub trait Responsable: Send + 'static {
     fn to_response(self) -> Response;
 }
@@ -77,9 +77,7 @@ impl Responsable for () {
 impl<T: Responsable> Responsable for (u16, T) {
     fn to_response(self) -> Response {
         let mut res = self.1.to_response();
-        if let Some(status) = Status::from_code(self.0) {
-            res.set_status(status);
-        }
+        res.set_status(Status::from_code(self.0).unwrap_or(Status::InternalServerError));
         res
     }
 }

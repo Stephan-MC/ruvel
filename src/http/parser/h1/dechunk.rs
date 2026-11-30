@@ -13,7 +13,6 @@ use crate::http::parser::semantics;
 use super::head::{ParseStatus, Span, TOKEN_MAP, parse_headers_only};
 
 pub(crate) const MAX_CHUNK_LINE: usize = 1024;
-pub(crate) const MAX_CHUNK_EXT_BYTES: usize = 1024;
 pub(crate) const MAX_TRAILER: usize = 8 * 1024;
 const MAX_TRAILER_HEADERS: usize = 32;
 const INLINE_CHUNK_SPANS: usize = 16;
@@ -185,14 +184,13 @@ impl Dechunker {
 
 /// Decode a chunked body from an immutable slice without allocating on `Ok(None)` (incomplete).
 /// Returns `Ok(Some((decoded_body, wire_bytes_consumed)))` when complete.
-#[cold]
-#[inline(never)]
 pub(crate) fn decode_chunked_slice(src: &[u8]) -> Result<Option<(Vec<u8>, usize)>, HttpStatus> {
     let mut pos = 0usize;
     let mut decoded_len = 0usize;
     let mut remaining_budget = MAX_REQUEST_BODY_SIZE as u64;
     let mut chunk_count = 0usize;
     let mut spans = [(0usize, 0usize); INLINE_CHUNK_SPANS];
+    let mut spill_spans: Vec<(usize, usize)> = Vec::new();
     let len = src.len();
 
     let wire_consumed = loop {
@@ -230,6 +228,8 @@ pub(crate) fn decode_chunked_slice(src: &[u8]) -> Result<Option<(Vec<u8>, usize)
 
         if chunk_count < INLINE_CHUNK_SPANS {
             spans[chunk_count] = (data_start, data_end);
+        } else {
+            spill_spans.push((data_start, data_end));
         }
         chunk_count += 1;
         decoded_len += clen;
@@ -245,19 +245,8 @@ pub(crate) fn decode_chunked_slice(src: &[u8]) -> Result<Option<(Vec<u8>, usize)
     for &(start, end) in &spans[..cached] {
         out.extend_from_slice(&src[start..end]);
     }
-    if chunk_count > INLINE_CHUNK_SPANS {
-        let mut spill_pos = spans[INLINE_CHUNK_SPANS - 1].1 + 2;
-        while let ParseStatus::Complete((line_consumed, chunk_len)) =
-            parse_chunk_size(&src[spill_pos..])?
-        {
-            if chunk_len == 0 {
-                break;
-            }
-            let data_start = spill_pos + line_consumed;
-            let data_end = data_start + chunk_len as usize;
-            out.extend_from_slice(&src[data_start..data_end]);
-            spill_pos = data_end + 2;
-        }
+    for &(start, end) in &spill_spans {
+        out.extend_from_slice(&src[start..end]);
     }
 
     Ok(Some((out, wire_consumed)))
@@ -284,10 +273,8 @@ fn parse_trailer_section(trailer_slice: &[u8]) -> Result<ParseStatus<usize>, Htt
     let mut storage = [const { MaybeUninit::<(Span, Span)>::uninit() }; MAX_TRAILER_HEADERS];
     match parse_headers_only(cap_slice, &mut storage)? {
         ParseStatus::Complete((trailers, consumed)) => {
-            for &(n_span, v_span) in trailers {
-                if semantics::is_forbidden_trailer(n_span.of(cap_slice))
-                    || std::str::from_utf8(v_span.of(cap_slice)).is_err()
-                {
+            for &(n_span, _) in trailers {
+                if semantics::is_forbidden_trailer(n_span.of(cap_slice)) {
                     return Err(HttpStatus::BadRequest);
                 }
             }
@@ -352,9 +339,10 @@ fn finish_chunk_size_line(
     let max_end = buf.len().min(MAX_CHUNK_LINE);
     let mut b = buf[i];
 
-    // A 17th hex digit exceeds 64 bits (413 on non-zero overflow, 400 on leading-zero DoS).
+    // A 17th hex digit exceeds 64 bits only when the top nibble of `size` is non-zero (413);
+    // otherwise it is excessive leading-zero padding (400).
     if i == 16 && HEX_LUT[b as usize] < 16 {
-        return Err(if size > 0 {
+        return Err(if (size >> 60) != 0 {
             HttpStatus::PayloadTooLarge
         } else {
             HttpStatus::BadRequest
@@ -372,7 +360,7 @@ fn finish_chunk_size_line(
             i += 1;
         }
         if i == max_end {
-            return if max_end < buf.len() {
+            return if buf.len() >= MAX_CHUNK_LINE {
                 Err(HttpStatus::BadRequest)
             } else {
                 Ok(ParseStatus::Partial)
@@ -422,7 +410,7 @@ fn finish_chunk_size_line(
             i += 1;
         }
         if i == max_end {
-            return if max_end < buf.len() {
+            return if buf.len() >= MAX_CHUNK_LINE {
                 Err(HttpStatus::BadRequest)
             } else {
                 Ok(ParseStatus::Partial)
@@ -434,12 +422,12 @@ fn finish_chunk_size_line(
     }
 
     if b == b'\r' {
+        if i + 2 > MAX_CHUNK_LINE {
+            return Err(HttpStatus::BadRequest);
+        }
         let rem = buf.len() - i;
         if rem < 2 {
             return Ok(ParseStatus::Partial);
-        }
-        if i + 2 > MAX_CHUNK_LINE {
-            return Err(HttpStatus::BadRequest);
         }
         if buf[i..].starts_with(b"\r\n") {
             return Ok(ParseStatus::Complete((i + 2, size)));
@@ -451,12 +439,9 @@ fn finish_chunk_size_line(
 }
 
 /// Enforce `chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS ( token / quoted-string ) ] )`
-/// per RFC 9112 §7.1.1 and cap extension bytes at [`MAX_CHUNK_EXT_BYTES`].
+/// per RFC 9112 §7.1.1 (bounded by [`MAX_CHUNK_LINE`]).
 #[inline]
 fn validate_chunk_extensions(ext: &[u8]) -> Result<(), HttpStatus> {
-    if ext.len() > MAX_CHUNK_EXT_BYTES {
-        return Err(HttpStatus::BadRequest);
-    }
     let mut i = 0usize;
     let n = ext.len();
 

@@ -24,9 +24,24 @@ impl Method {
     /// Number of supported HTTP methods.
     pub const COUNT: usize = 9;
 
+    /// All [`Method`] variants in discriminant order (`0..Method::COUNT`).
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Get,
+        Self::Post,
+        Self::Put,
+        Self::Delete,
+        Self::Patch,
+        Self::Head,
+        Self::Options,
+        Self::Trace,
+        Self::Connect,
+    ];
+
     /// Parse an HTTP [`Method`] from raw wire bytes (case-sensitive, RFC 9110 §9.1).
     ///
-    /// - Returns `Ok(Method)` for the 9 standard uppercase HTTP methods.
+    /// - Returns `Ok(Method)` for the 8 supported uppercase HTTP methods (`GET`, `HEAD`, `POST`,
+    ///   `PUT`, `DELETE`, `PATCH`, `OPTIONS`, `TRACE`).
+    /// - Returns `Err(Status::MethodNotAllowed)` (`405`) for `CONNECT` (not supported by this server).
     /// - Returns `Err(Status::BadRequest)` (`400`) if `bytes` is empty, contains non-token bytes,
     ///   or is the reserved HTTP/2 connection preface pseudo-method `PRI` (RFC 9113 §3.4 / §11.6).
     /// - Returns `Err(Status::NotImplemented)` (`501`) for any other valid RFC 9110 token (`1*tchar`).
@@ -111,25 +126,23 @@ mod tests {
 
     #[test]
     fn standard_methods_round_trip_and_discriminants_are_stable() {
-        let all = [
-            Method::Get,
-            Method::Post,
-            Method::Put,
-            Method::Delete,
-            Method::Patch,
-            Method::Head,
-            Method::Options,
-            Method::Trace,
-            Method::Connect,
-        ];
-        assert_eq!(all.len(), Method::COUNT);
+        assert_eq!(Method::ALL.len(), Method::COUNT);
         assert_eq!(std::mem::size_of::<Method>(), 1);
-        for (idx, m) in all.into_iter().enumerate() {
+        for (idx, m) in Method::ALL.into_iter().enumerate() {
             assert_eq!(m as usize, idx);
-            assert_eq!(Method::from_bytes(m.as_bytes()), Ok(m));
-            assert_eq!(m.as_str().parse::<Method>(), Ok(m));
-            assert_eq!(Method::try_from(m.as_str()), Ok(m));
             assert_eq!(m.to_string(), m.as_str());
+            if m == Method::Connect {
+                assert_eq!(
+                    Method::from_bytes(m.as_bytes()),
+                    Err(Status::MethodNotAllowed)
+                );
+                assert_eq!(m.as_str().parse::<Method>(), Err(Status::MethodNotAllowed));
+                assert_eq!(Method::try_from(m.as_str()), Err(Status::MethodNotAllowed));
+            } else {
+                assert_eq!(Method::from_bytes(m.as_bytes()), Ok(m));
+                assert_eq!(m.as_str().parse::<Method>(), Ok(m));
+                assert_eq!(Method::try_from(m.as_str()), Ok(m));
+            }
         }
     }
 

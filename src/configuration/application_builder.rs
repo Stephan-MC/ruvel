@@ -1,38 +1,42 @@
-pub(crate) use crate::foundation::Application;
 use crate::{
     configuration::{Middleware, Routing},
-    console, http,
+    console,
+    foundation::{Application, Scheduler},
+    http,
     routing::Router,
     support::ServiceProvider,
 };
-use std::{any::type_name, sync::Arc};
+use std::{any::type_name, sync::Arc, time::Duration};
 
-#[derive(Default)]
-pub struct Scheduler {}
-
-type RoutingCallback = Box<dyn FnOnce(&mut Router)>;
+type MiddlewareCallback = Box<dyn FnOnce(&mut Middleware)>;
 
 pub struct ApplicationBuilder {
     app: Application,
-    routing_callbacks: Vec<RoutingCallback>,
+    routings: Vec<Routing>,
+    middleware_callbacks: Vec<MiddlewareCallback>,
 }
 
 impl ApplicationBuilder {
     pub fn new(app: Application) -> Self {
         Self {
             app,
-            routing_callbacks: Vec::new(),
+            routings: Vec::new(),
+            middleware_callbacks: Vec::new(),
         }
     }
 
+    /// Register a user service provider (guaranteed to run after base providers).
     pub fn with_provider<P: ServiceProvider + 'static>(mut self, provider: P) -> Self {
         self.app.register_provider(provider);
 
         self
     }
 
-    pub fn with_providers(mut self, mut providers: Vec<Box<dyn ServiceProvider>>) -> Self {
-        self.app.providers.append(&mut providers);
+    /// Register multiple user service providers in order (guaranteed to run after base providers).
+    pub fn with_providers(mut self, providers: Vec<Box<dyn ServiceProvider>>) -> Self {
+        for provider in providers {
+            self.app.register_boxed_provider(provider);
+        }
         self
     }
 
@@ -42,16 +46,21 @@ impl ApplicationBuilder {
         self
     }
 
+    /// Set the idle timeout for keep-alive connections (`Duration::ZERO` disables it).
+    pub fn keep_alive_timeout(mut self, timeout: Duration) -> Self {
+        self.app.set_keep_alive_timeout(timeout);
+
+        self
+    }
+
     /// Register routes on the router using the [`Routing`](crate::configuration::Routing) configuration builder.
     pub fn with_routing<F>(mut self, callback: F) -> Self
     where
-        F: FnOnce(&mut Routing) + 'static,
+        F: FnOnce(&mut Routing),
     {
         let mut routing = Routing::new();
         callback(&mut routing);
-        self.routing_callbacks.push(Box::new(move |router| {
-            routing.register(router);
-        }));
+        self.routings.push(routing);
 
         self
     }
@@ -73,19 +82,14 @@ impl ApplicationBuilder {
         self
     }
 
-    /// Configure global middleware, groups, and aliases via HttpKernel after resolution.
-    pub fn with_middleware<F>(self, callback: F) -> Self
+    /// Configure global middleware, groups, and aliases on the application router.
+    ///
+    /// Multiple calls to `with_middleware` accumulate in call order.
+    pub fn with_middleware<F>(mut self, callback: F) -> Self
     where
-        F: FnOnce(&mut Middleware) + Send + Sync + 'static,
+        F: FnOnce(&mut Middleware) + 'static,
     {
-        let callback_cell = std::sync::Mutex::new(Some(callback));
-        self.app
-            .container
-            .after_resolving::<http::Kernel, _>(move |kernel, _| {
-                if let Some(cb) = callback_cell.lock().unwrap().take() {
-                    kernel.configure_middleware(cb);
-                }
-            });
+        self.middleware_callbacks.push(Box::new(callback));
         self
     }
 
@@ -97,23 +101,32 @@ impl ApplicationBuilder {
     }
 
     pub fn create(mut self) -> Application {
-        // 1. Resolve the HttpKernel from the container (which runs after_resolving to configure
-        //    global middleware, groups, and aliases directly on the router)
+        // 1. Resolve the HttpKernel from the container
         let kernel = self
             .app
             .make::<http::Kernel>()
             .unwrap_or_else(|_| panic!("{:?} must be registered", type_name::<http::Kernel>()));
 
-        // 2. Clone the router (preserving its global middleware, groups, and aliases) and run routing callbacks
+        // 2. Clone the router and apply accumulated middleware callbacks once in call order
         let mut router = (*kernel.get_router()).clone();
-        for callback in self.routing_callbacks.drain(..) {
-            callback(&mut router);
+        if !self.middleware_callbacks.is_empty() {
+            let mut config = Middleware::new();
+            for callback in self.middleware_callbacks.drain(..) {
+                callback(&mut config);
+            }
+            let resolved = config.resolve();
+            router.install_middleware(resolved.global, resolved.groups, resolved.aliases);
         }
 
-        // 3. Set the router on the kernel and bind it in the container
+        // 3. Register all accumulated routing configurations
+        for routing in self.routings.drain(..) {
+            routing.register(&mut router);
+        }
+
+        // 4. Share the final Router between Kernel and Container without deep-cloning
         let router_arc = Arc::new(router);
         kernel.set_router(Arc::clone(&router_arc));
-        self.app.container.instance((*router_arc).clone());
+        self.app.container.instance_arc(router_arc);
 
         self.app
     }

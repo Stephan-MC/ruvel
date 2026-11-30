@@ -172,6 +172,7 @@ pub(crate) struct ParsedHead {
     pub target: Span,
     pub path: Span,
     pub query: Span,
+    pub authority: Option<Span>,
     pub version: u8,
     pub headers_len: usize,
     pub consumed: usize,
@@ -270,9 +271,6 @@ pub(crate) unsafe fn parse_method(
             if (word & 0x0000_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"PATCH \0\0") {
                 return Ok(Some((Method::Patch, unsafe { ptr.add(6) })));
             }
-            if word == u64::from_le_bytes(*b"CONNECT ") {
-                return Ok(Some((Method::Connect, unsafe { ptr.add(8) })));
-            }
             if (word & 0x0000_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"TRACE \0\0") {
                 return Ok(Some((Method::Trace, unsafe { ptr.add(6) })));
             }
@@ -318,7 +316,7 @@ fn is_valid_version_prefix(s: &[u8]) -> bool {
         return true;
     }
     if (s[5] == b'2' || s[5] == b'3') && s[6] == b'\r' {
-        return n == 7 || (n == 8 && s[7] == b'\n');
+        return n == 7;
     }
     if s[6] != b'.' {
         return false;
@@ -385,13 +383,6 @@ unsafe fn parse_version_cold(
         return Err(HttpStatus::HttpVersionNotSupported);
     }
 
-    if matches!(s.get(..8), Some(b"HTTP/1.1" | b"HTTP/1.0")) && rem >= 9 && s[8] != b'\r' {
-        return Err(HttpStatus::BadRequest);
-    }
-    if matches!(s.get(..9), Some(b"HTTP/1.1\r" | b"HTTP/1.0\r")) && rem >= 10 && s[9] != b'\n' {
-        return Err(HttpStatus::BadRequest);
-    }
-
     if rem < 10 && is_valid_version_prefix(s) {
         return Ok(None);
     }
@@ -399,13 +390,15 @@ unsafe fn parse_version_cold(
     Err(HttpStatus::BadRequest)
 }
 
+pub(crate) type ParsedHeaders<'a> = (&'a [(Span, Span)], usize);
+
 /// Parses standalone HTTP headers (chunked trailers) into 16-byte `(Span, Span)` offsets
 /// with strict `\r\n` enforcement.
 #[inline]
 pub(crate) fn parse_headers_only<'a>(
     buf: &[u8],
     headers: &'a mut [MaybeUninit<(Span, Span)>],
-) -> Result<ParseStatus<(&'a [(Span, Span)], usize)>, HttpStatus> {
+) -> Result<ParseStatus<ParsedHeaders<'a>>, HttpStatus> {
     let mut sink = SpanSink::new(headers);
     let base = buf.as_ptr();
     let end = unsafe { base.add(buf.len()) };
@@ -482,6 +475,44 @@ pub(crate) unsafe fn consume_crlf(
     }
 }
 
+/// Scalar header-name scan up to `':'`, shared by `parse_headers_scalar` and SIMD tails.
+#[inline(always)]
+pub(crate) unsafe fn scan_header_name_scalar(
+    mut ptr: *const u8,
+    end: *const u8,
+) -> Result<ParseStatus<*const u8>, HttpStatus> {
+    while ptr < end {
+        let b = unsafe { *ptr };
+        if TOKEN_MAP[b as usize] == 0 {
+            if b == b':' {
+                return Ok(ParseStatus::Complete(ptr));
+            }
+            return Err(HttpStatus::BadRequest);
+        }
+        ptr = unsafe { ptr.add(1) };
+    }
+    Ok(ParseStatus::Partial)
+}
+
+/// Scalar header-value scan up to `'\r'`, shared by `parse_headers_scalar` and SIMD tails.
+#[inline(always)]
+pub(crate) unsafe fn scan_header_value_scalar(
+    mut ptr: *const u8,
+    end: *const u8,
+) -> Result<ParseStatus<*const u8>, HttpStatus> {
+    while ptr < end {
+        let b = unsafe { *ptr };
+        if HEADER_VALUE_MAP[b as usize] == 0 {
+            if b == b'\r' {
+                return Ok(ParseStatus::Complete(ptr));
+            }
+            return Err(HttpStatus::BadRequest);
+        }
+        ptr = unsafe { ptr.add(1) };
+    }
+    Ok(ParseStatus::Partial)
+}
+
 /// Strict `\r\n` scalar header loop writing spans into [`SpanSink`].
 #[inline]
 unsafe fn parse_headers_scalar(
@@ -510,19 +541,10 @@ unsafe fn parse_headers_scalar(
         }
 
         let name_start = ptr;
-        while ptr < end {
-            let b = unsafe { *ptr };
-            if TOKEN_MAP[b as usize] == 0 {
-                if b == b':' {
-                    break;
-                }
-                return Err(HttpStatus::BadRequest);
-            }
-            ptr = unsafe { ptr.add(1) };
-        }
-        if ptr == end {
-            return Ok(ParseStatus::Partial);
-        }
+        ptr = match unsafe { scan_header_name_scalar(ptr, end)? } {
+            ParseStatus::Complete(p) => p,
+            ParseStatus::Partial => return Ok(ParseStatus::Partial),
+        };
         if ptr == name_start {
             return Err(HttpStatus::BadRequest);
         }
@@ -530,19 +552,10 @@ unsafe fn parse_headers_scalar(
         ptr = unsafe { skip_colon_and_ows(ptr, end) };
 
         let val_start = ptr;
-        while ptr < end {
-            let b = unsafe { *ptr };
-            if HEADER_VALUE_MAP[b as usize] == 0 {
-                if b == b'\r' {
-                    break;
-                }
-                return Err(HttpStatus::BadRequest);
-            }
-            ptr = unsafe { ptr.add(1) };
-        }
-        if ptr == end {
-            return Ok(ParseStatus::Partial);
-        }
+        ptr = match unsafe { scan_header_value_scalar(ptr, end)? } {
+            ParseStatus::Complete(p) => p,
+            ParseStatus::Partial => return Ok(ParseStatus::Partial),
+        };
 
         let val_end = unsafe { trim_trailing_ows(val_start, ptr) };
         ptr = match unsafe { consume_crlf(ptr, end)? } {
@@ -566,6 +579,7 @@ enum LineParse {
         target: Span,
         path: Span,
         query: Span,
+        authority: Option<Span>,
         version: u8,
         next_off: usize,
     },
@@ -623,13 +637,14 @@ unsafe fn parse_request_line_scalar(buf: &[u8]) -> Result<LineParse, HttpStatus>
         None => return Ok(LineParse::PartialTargetOrVersion),
     };
 
-    let (path, query) = validate_target(buf, path_start_off, path_end_off, method)?;
+    let (path, query, authority) = validate_target(buf, path_start_off, path_end_off, method)?;
     let next_off = unsafe { next_ptr.offset_from(base) as usize };
     Ok(LineParse::Complete {
         method,
         target: span(path_start_off, path_end_off),
         path,
         query,
+        authority,
         version,
         next_off,
     })
@@ -642,16 +657,17 @@ unsafe fn parse_request_scalar(
     sink: &mut SpanSink<'_>,
 ) -> Result<ParseStatus<ParsedHead>, HttpStatus> {
     let line_limit = buf.len().min(REQUEST_LINE_SIZE);
-    let (method, target, path, query, version, next_off) =
+    let (method, target, path, query, authority, version, next_off) =
         match unsafe { parse_request_line_scalar(&buf[..line_limit])? } {
             LineParse::Complete {
                 method,
                 target,
                 path,
                 query,
+                authority,
                 version,
                 next_off,
-            } => (method, target, path, query, version, next_off),
+            } => (method, target, path, query, authority, version, next_off),
             LineParse::PartialMethod | LineParse::PartialTargetOrVersion => {
                 return Ok(ParseStatus::Partial);
             }
@@ -669,6 +685,7 @@ unsafe fn parse_request_scalar(
                 target,
                 path,
                 query,
+                authority,
                 version,
                 headers_len,
                 consumed,
@@ -865,6 +882,8 @@ pub struct Head {
     pub target: Span,
     pub path: Span,
     pub query: Span,
+    /// Authority from an RFC 9112 §3.2.2 `absolute-form` target, if present.
+    pub authority: Option<Span>,
     pub keep_alive: bool,
     pub expect_100_continue: bool,
     pub body: Body,
@@ -890,6 +909,7 @@ impl Head {
             target: Span { start: 0, end: 0 },
             path: Span { start: 0, end: 0 },
             query: Span { start: 0, end: 0 },
+            authority: None,
             keep_alive: true,
             expect_100_continue: false,
             body: Body::None,
@@ -906,7 +926,7 @@ impl Head {
 
     #[inline]
     pub(crate) fn header_spans(&self) -> &[(Span, Span)] {
-        // SAFETY: `self.hdrs[..self.len]` are initialized by `SpanHeaderSink::write_header`
+        // SAFETY: `self.hdrs[..self.len]` are initialized by `SpanSink::write_header`
         // and `self.len <= MAX_REQUEST_HEADERS`.
         unsafe { std::slice::from_raw_parts(self.hdrs.as_ptr().cast(), self.len) }
     }
@@ -966,19 +986,11 @@ impl Head {
 
     #[inline]
     fn finalize_parsed(&mut self, b: &[u8], parsed: ParsedHead) -> Result<usize, HttpStatus> {
-        // SAFETY: `dispatch_parse` guarantees `parsed.headers_len <= MAX_REQUEST_HEADERS` and
-        // all `self.hdrs[..parsed.headers_len]` slots were initialized.
-        self.len = parsed.headers_len;
+        // Clear previous header count before validating so a failed parse never leaves
+        // `self.header_spans()` referencing spans from an earlier buffer.
+        self.len = 0;
+
         let minor = parsed.version;
-        self.minor = minor;
-        self.host = None;
-        self.expect_100_continue = false;
-
-        self.method = parsed.method;
-        self.target = parsed.target;
-        self.path = parsed.path;
-        self.query = parsed.query;
-
         // Only what framing and RFC 9112 semantics need is interpreted eagerly; switch on length first.
         let mut host: Option<Span> = None;
         let mut expect_100_continue = false;
@@ -987,9 +999,15 @@ impl Head {
         let mut chunked = false;
         let (mut close, mut ka) = (false, false);
 
-        // SAFETY: `dispatch_parse` guarantees every initialized slot in `self.header_spans()` holds
-        // in-bounds `Span`s into `b`.
-        for &(n_span, v_span) in self.header_spans() {
+        // SAFETY: `dispatch_parse` guarantees `parsed.headers_len <= MAX_REQUEST_HEADERS` and
+        // every initialized slot holds in-bounds `Span`s into `b`.
+        let spans = unsafe {
+            std::slice::from_raw_parts(
+                self.hdrs.as_ptr().cast::<(Span, Span)>(),
+                parsed.headers_len,
+            )
+        };
+        for &(n_span, v_span) in spans {
             match n_span.len() {
                 4 if unsafe { n_span.of_unchecked(b) }.eq_ignore_ascii_case(b"host") => {
                     let val = unsafe { v_span.of_unchecked(b) };
@@ -1035,14 +1053,24 @@ impl Head {
             }
         }
 
-        // ── request-smuggling guards and framing ──
-        if saw_te && (content_length.is_some() || minor == 0) {
+        // ── request-smuggling guards and framing (RFC 9112 §6.3) ──
+        if saw_te && (!chunked || content_length.is_some() || minor == 0) {
             return Err(HttpStatus::BadRequest);
         }
         if minor == 1 && host.is_none() {
             return Err(HttpStatus::BadRequest);
         }
-        self.host = host;
+
+        // Commit all parsed head fields atomically only after every validation check succeeds.
+        self.len = parsed.headers_len;
+        self.minor = minor;
+        self.method = parsed.method;
+        self.target = parsed.target;
+        self.path = parsed.path;
+        self.query = parsed.query;
+        self.authority = parsed.authority;
+        // RFC 9112 §3.2.2: absolute-form target authority takes precedence over Host.
+        self.host = parsed.authority.or(host);
         self.expect_100_continue = expect_100_continue;
         self.keep_alive = if minor == 1 { !close } else { ka && !close };
         self.body = if chunked {
@@ -1098,11 +1126,12 @@ pub(crate) fn validate_target(
     t0: usize,
     t1: usize,
     method: Method,
-) -> Result<(Span, Span), HttpStatus> {
+) -> Result<(Span, Span, Option<Span>), HttpStatus> {
     debug_assert!(t0 < t1 && t1 <= b.len());
     // SAFETY: Callers guarantee non-empty in-bounds target offsets `[t0..t1)` inside `b`.
     if unsafe { *b.get_unchecked(t0) } == b'/' {
-        validate_origin_target(b, t0, t1)
+        let (path, query) = validate_origin_target(b, t0, t1)?;
+        Ok((path, query, None))
     } else {
         validate_non_origin_target(b, t0, t1, method)
     }
@@ -1145,8 +1174,8 @@ fn validate_origin_target(b: &[u8], t0: usize, t1: usize) -> Result<(Span, Span)
     })
 }
 
-/// Validate non-origin RFC 9112 §3.2 `request-target` forms (`*`, `authority-form`, `absolute-form`),
-/// returning `(path_span, query_span)`.
+/// Validate non-origin RFC 9112 §3.2 `request-target` forms (`*`, `absolute-form`),
+/// returning `(path_span, query_span, authority_span)`.
 #[cold]
 #[inline(never)]
 fn validate_non_origin_target(
@@ -1154,12 +1183,12 @@ fn validate_non_origin_target(
     t0: usize,
     t1: usize,
     method: Method,
-) -> Result<(Span, Span), HttpStatus> {
+) -> Result<(Span, Span, Option<Span>), HttpStatus> {
     let target = &b[t0..t1];
 
     if target == b"*" {
         return if method == Method::Options {
-            Ok((span(t0, t1), Span::default()))
+            Ok((span(t0, t1), Span::default(), None))
         } else {
             Err(HttpStatus::MethodNotAllowed)
         };
@@ -1198,17 +1227,6 @@ fn validate_non_origin_target(
         i += 1;
     }
 
-    if method == Method::Connect {
-        return if scheme_sep.is_none()
-            && question_pos.is_none()
-            && semantics::is_valid_authority_bytes(target)
-        {
-            Ok((span(t0, t1), Span::default()))
-        } else {
-            Err(HttpStatus::BadRequest)
-        };
-    }
-
     if let Some(colon) = scheme_sep {
         if !semantics::is_valid_scheme(&target[..colon]) {
             return Err(HttpStatus::BadRequest);
@@ -1221,17 +1239,20 @@ fn validate_non_origin_target(
         }
 
         let after_scheme = &target[after_scheme_start..query_end];
-        let (authority, path_span) = match after_scheme.iter().position(|&c| c == b'/') {
-            Some(slash) => (
-                &after_scheme[..slash],
-                span(t0 + after_scheme_start + slash, t0 + query_end),
-            ),
-            None => (
-                after_scheme,
-                // Points to the first `/` in `://`, yielding `b"/"` without allocation.
-                span(t0 + colon + 1, t0 + colon + 2),
-            ),
-        };
+        let (authority, authority_span, path_span) =
+            match after_scheme.iter().position(|&c| c == b'/') {
+                Some(slash) => (
+                    &after_scheme[..slash],
+                    span(t0 + after_scheme_start, t0 + after_scheme_start + slash),
+                    span(t0 + after_scheme_start + slash, t0 + query_end),
+                ),
+                None => (
+                    after_scheme,
+                    span(t0 + after_scheme_start, t0 + query_end),
+                    // Points to the first `/` in `://`, yielding `b"/"` without allocation.
+                    span(t0 + colon + 1, t0 + colon + 2),
+                ),
+            };
 
         if !semantics::is_valid_host_bytes(authority) {
             return Err(HttpStatus::BadRequest);
@@ -1241,7 +1262,7 @@ fn validate_non_origin_target(
             Some(q) => span(t0 + q + 1, t1),
             None => Span::default(),
         };
-        return Ok((path_span, query_span));
+        return Ok((path_span, query_span, Some(authority_span)));
     }
 
     Err(HttpStatus::BadRequest)
@@ -1294,7 +1315,9 @@ fn parse_transfer_encoding_slow(
         }
         if coding.eq_ignore_ascii_case(b"chunked") {
             *chunked = true;
-        } else if !coding.eq_ignore_ascii_case(b"identity") {
+        } else if coding.eq_ignore_ascii_case(b"identity") {
+            return Err(HttpStatus::BadRequest);
+        } else {
             return Err(HttpStatus::NotImplemented);
         }
     }

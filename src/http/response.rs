@@ -82,12 +82,19 @@ impl Response {
     pub const HTTP_GATEWAY_TIMEOUT: u16 = 504;
     pub const HTTP_VERSION_NOT_SUPPORTED: u16 = 505;
 
-    /// Create a new Response initialized from an [`Status`].
-    /// Defaults to `Content-Type: text/html; charset=utf-8`.
+    /// Create a new Response initialized from a [`Status`].
+    /// Defaults to `Content-Type: text/html; charset=utf-8` for statuses that carry content
+    /// (omitting it on `1xx`, `204`, `205`, and `304` per RFC 9110).
     pub fn new(status: Status) -> Self {
+        let code = status.code();
+        let omit_content_type = (100..200).contains(&code) || matches!(code, 204 | 205 | 304);
         Self {
             status,
-            headers: Headers::with_single("Content-Type", "text/html; charset=utf-8"),
+            headers: if omit_content_type {
+                Headers::new()
+            } else {
+                Headers::with_single("Content-Type", "text/html; charset=utf-8")
+            },
             body: Vec::new(),
         }
     }
@@ -227,80 +234,115 @@ impl Response {
         // Reserve enough space up front to avoid multiple growth reallocations on fresh buffers.
         let extra = if is_head { 160 } else { 160 + self.body.len() };
         buffer.reserve(extra);
-        let _ = self.write_to_sink(buffer, is_head);
-    }
-
-    /// Serialize this response directly into a fixed byte slice without heap allocation.
-    /// Returns `Some(bytes_written)` if the serialized response fits in `dst`, or `None` otherwise.
-    #[allow(dead_code)]
-    pub(crate) fn write_to_slice(&self, dst: &mut [u8]) -> Option<usize> {
-        self.write_to_slice_for(dst, false)
+        let _ = self.write_to_sink(buffer, is_head, true);
     }
 
     /// Serialize this response directly into a fixed byte slice without heap allocation,
     /// suppressing body bytes for `HEAD` requests.
     pub(crate) fn write_to_slice_for(&self, dst: &mut [u8], is_head: bool) -> Option<usize> {
         let mut sink = SliceSink { dst, pos: 0 };
-        self.write_to_sink(&mut sink, is_head).then_some(sink.pos)
+        self.write_to_sink(&mut sink, is_head, true)
+            .then_some(sink.pos)
+    }
+
+    /// Serialize only the response status line and headers into `dst` without copying `self.body`.
+    /// Returns `Some((head_bytes, should_write_body))` when headers fit in `dst`.
+    pub(crate) fn write_head_to_slice(
+        &self,
+        dst: &mut [u8],
+        is_head: bool,
+    ) -> Option<(usize, bool)> {
+        let mut sink = SliceSink { dst, pos: 0 };
+        if !self.write_to_sink(&mut sink, is_head, false) {
+            return None;
+        }
+        let emit_body = !self.suppresses_body(is_head) && !self.body.is_empty();
+        Some((sink.pos, emit_body))
+    }
+
+    /// Serialize a minimal empty-body error response (`Content-Length: 0`, `Connection: close`,
+    /// optional `Allow`, and `Date`) directly into `dst` without heap allocation.
+    pub(crate) fn write_error_to_slice(
+        status: Status,
+        allow: Option<&str>,
+        dst: &mut [u8],
+    ) -> Option<usize> {
+        let mut sink = SliceSink { dst, pos: 0 };
+        if !write_status_line(&mut sink, status)
+            || !sink.write_bytes(b"Content-Length: 0\r\nConnection: close\r\n")
+        {
+            return None;
+        }
+        if let Some(allow_val) = allow
+            && (!sink.write_bytes(b"Allow: ")
+                || !sink.write_bytes(allow_val.as_bytes())
+                || !sink.write_bytes(b"\r\n"))
+        {
+            return None;
+        }
+        if !super::date::with_current_date_header(|line| sink.write_bytes(line))
+            || !sink.write_bytes(b"\r\n")
+        {
+            return None;
+        }
+        Some(sink.pos)
     }
 
     #[inline]
-    fn write_to_sink<S: ByteSink>(&self, sink: &mut S, is_head: bool) -> bool {
-        let static_status: Option<&[u8]> = match self.status {
-            Status::Ok => Some(b"HTTP/1.1 200 OK\r\n"),
-            Status::Created => Some(b"HTTP/1.1 201 Created\r\n"),
-            Status::Accepted => Some(b"HTTP/1.1 202 Accepted\r\n"),
-            Status::NoContent => Some(b"HTTP/1.1 204 No Content\r\n"),
-            Status::BadRequest => Some(b"HTTP/1.1 400 Bad Request\r\n"),
-            Status::Unauthorized => Some(b"HTTP/1.1 401 Unauthorized\r\n"),
-            Status::Forbidden => Some(b"HTTP/1.1 403 Forbidden\r\n"),
-            Status::NotFound => Some(b"HTTP/1.1 404 Not Found\r\n"),
-            Status::MethodNotAllowed => Some(b"HTTP/1.1 405 Method Not Allowed\r\n"),
-            Status::InternalServerError => Some(b"HTTP/1.1 500 Internal Server Error\r\n"),
-            Status::NotImplemented => Some(b"HTTP/1.1 501 Not Implemented\r\n"),
-            Status::BadGateway => Some(b"HTTP/1.1 502 Bad Gateway\r\n"),
-            Status::ServiceUnavailable => Some(b"HTTP/1.1 503 Service Unavailable\r\n"),
-            _ => None,
-        };
+    fn suppresses_body(&self, is_head: bool) -> bool {
+        let code = self.status_code();
+        is_head || (100..200).contains(&code) || matches!(code, 204 | 205 | 304)
+    }
 
-        let mut num_buf = [0u8; 20];
-        if let Some(status_line) = static_status {
-            if !sink.write_bytes(status_line) {
-                return false;
-            }
-        } else if !sink.write_bytes(b"HTTP/1.1 ")
-            || !sink.write_bytes(format_usize_ascii(
-                self.status_code() as usize,
-                &mut num_buf,
-            ))
-            || !sink.write_bytes(b" ")
-            || !sink.write_bytes(self.status_message().as_bytes())
-            || !sink.write_bytes(b"\r\n")
-        {
+    #[inline]
+    fn write_to_sink<S: ByteSink>(&self, sink: &mut S, is_head: bool, include_body: bool) -> bool {
+        if !write_status_line(sink, self.status) {
             return false;
         }
+
+        let mut num_buf = [0u8; 20];
 
         let code = self.status_code();
         let is_informational = (100..200).contains(&code);
         let forbid_content_length = is_informational || code == 204;
-        let suppress_body = is_head || forbid_content_length || code == 304;
-        let preserve_manual_cl = !forbid_content_length && (is_head || code == 304);
+        let is_reset_content = code == 205;
+        let is_not_modified = code == 304;
+        let suppress_body = self.suppresses_body(is_head);
+        let preserve_manual_cl =
+            !forbid_content_length && !is_reset_content && (is_head || is_not_modified);
         let has_manual_cl = preserve_manual_cl && self.headers.contains_key("Content-Length");
 
-        if !forbid_content_length
-            && !has_manual_cl
-            && (!sink.write_bytes(b"Content-Length: ")
-                || !sink.write_bytes(format_usize_ascii(self.body.len(), &mut num_buf))
-                || !sink.write_bytes(b"\r\n"))
-        {
-            return false;
+        if !forbid_content_length && !has_manual_cl {
+            let auto_cl = if is_reset_content {
+                Some(0usize)
+            } else if !is_not_modified || !self.body.is_empty() {
+                Some(self.body.len())
+            } else {
+                None
+            };
+            if let Some(cl) = auto_cl
+                && (!sink.write_bytes(b"Content-Length: ")
+                    || !sink.write_bytes(format_usize_ascii(cl, &mut num_buf))
+                    || !sink.write_bytes(b"\r\n"))
+            {
+                return false;
+            }
         }
 
         let skip_header_cl = forbid_content_length || !has_manual_cl;
         let mut emitted_manual_cl = false;
         let mut has_manual_date = false;
         for (k, v) in self.headers.iter() {
-            if k.eq_ignore_ascii_case("content-length") {
+            if !crate::http::parser::semantics::is_valid_token(k.as_bytes())
+                || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+            {
+                continue;
+            }
+            if k.len() == 17 && k.eq_ignore_ascii_case("transfer-encoding") {
+                // `Response` frames bodies via `Content-Length`; never emit conflicting `Transfer-Encoding`.
+                continue;
+            }
+            if k.len() == 14 && k.eq_ignore_ascii_case("content-length") {
                 if skip_header_cl || emitted_manual_cl {
                     continue;
                 }
@@ -327,18 +369,43 @@ impl Response {
         if !sink.write_bytes(b"\r\n") {
             return false;
         }
-        if suppress_body {
+        if !include_body || suppress_body {
             true
         } else {
             sink.write_bytes(&self.body)
         }
     }
+}
 
-    // TODO: Send the response to the client
-    pub fn send(self) {
-        //TODO: Add date to be sent to every response's header
-        self.header("Date", "");
+#[inline]
+fn write_status_line<S: ByteSink>(sink: &mut S, status: Status) -> bool {
+    let static_status: Option<&[u8]> = match status {
+        Status::Ok => Some(b"HTTP/1.1 200 OK\r\n"),
+        Status::Created => Some(b"HTTP/1.1 201 Created\r\n"),
+        Status::Accepted => Some(b"HTTP/1.1 202 Accepted\r\n"),
+        Status::NoContent => Some(b"HTTP/1.1 204 No Content\r\n"),
+        Status::BadRequest => Some(b"HTTP/1.1 400 Bad Request\r\n"),
+        Status::Unauthorized => Some(b"HTTP/1.1 401 Unauthorized\r\n"),
+        Status::Forbidden => Some(b"HTTP/1.1 403 Forbidden\r\n"),
+        Status::NotFound => Some(b"HTTP/1.1 404 Not Found\r\n"),
+        Status::MethodNotAllowed => Some(b"HTTP/1.1 405 Method Not Allowed\r\n"),
+        Status::InternalServerError => Some(b"HTTP/1.1 500 Internal Server Error\r\n"),
+        Status::NotImplemented => Some(b"HTTP/1.1 501 Not Implemented\r\n"),
+        Status::BadGateway => Some(b"HTTP/1.1 502 Bad Gateway\r\n"),
+        Status::ServiceUnavailable => Some(b"HTTP/1.1 503 Service Unavailable\r\n"),
+        _ => None,
+    };
+
+    if let Some(status_line) = static_status {
+        return sink.write_bytes(status_line);
     }
+
+    let mut num_buf = [0u8; 20];
+    sink.write_bytes(b"HTTP/1.1 ")
+        && sink.write_bytes(format_usize_ascii(status.code() as usize, &mut num_buf))
+        && sink.write_bytes(b" ")
+        && sink.write_bytes(status.message().as_bytes())
+        && sink.write_bytes(b"\r\n")
 }
 
 trait ByteSink {

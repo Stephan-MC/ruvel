@@ -365,14 +365,11 @@ mod tests {
         assert_eq!(opt.as_request().path(), b"*");
         assert_eq!(opt.as_request().query(), b"");
 
-        let Status::Complete(conn_req, _) =
-            parse_slice(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
-                .unwrap()
-        else {
-            panic!("expected complete");
-        };
-        assert_eq!(conn_req.as_request().method(), Method::Connect);
-        assert_eq!(conn_req.as_request().path(), b"example.com:443");
+        // CONNECT is rejected by this server with 405 Method Not Allowed.
+        assert_eq!(
+            parse_slice(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n").err(),
+            Some(HttpStatus::MethodNotAllowed)
+        );
 
         let Status::Complete(abs, _) =
             parse_slice(b"GET http://example.com/v1?x=1%202 HTTP/1.0\r\n\r\n").unwrap()
@@ -381,27 +378,56 @@ mod tests {
         };
         assert_eq!(abs.as_request().path(), b"/v1");
         assert_eq!(abs.as_request().query(), b"x=1%202");
+        assert_eq!(abs.as_request().authority_str(), Some("example.com"));
+        assert_eq!(
+            abs.head.host.map(|s| s.of(abs.raw_head)),
+            Some(&b"example.com"[..])
+        );
 
         let Status::Complete(root_abs, _) =
-            parse_slice(b"GET http://example.com?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            parse_slice(b"GET http://example.com?a=1 HTTP/1.1\r\nHost: ignored.test\r\n\r\n")
                 .unwrap()
         else {
             panic!("expected complete");
         };
         assert_eq!(root_abs.as_request().path(), b"/");
         assert_eq!(root_abs.as_request().query(), b"a=1");
+        assert_eq!(root_abs.as_request().authority_str(), Some("example.com"));
+        assert_eq!(
+            root_abs.head.host.map(|s| s.of(root_abs.raw_head)),
+            Some(&b"example.com"[..])
+        );
 
-        // Invalid targets / host ports
+        // Valid IPv6 / IPvFuture Host headers
+        for ok_host in [
+            &b"GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: [2001:db8::1]\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: [v1.fe80::a+en1]\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: ex%20ample.com:80\r\n\r\n"[..],
+        ] {
+            assert!(
+                matches!(parse_slice(ok_host), Ok(Status::Complete(_, _))),
+                "{}",
+                String::from_utf8_lossy(ok_host)
+            );
+        }
+
+        // Invalid targets / host / IP-literals / host ports
         for bad in [
             &b"GET /bad#frag HTTP/1.1\r\nHost: a\r\n\r\n"[..],
             &b"GET /bad%ZZ HTTP/1.1\r\nHost: a\r\n\r\n"[..],
             &b"GET foo HTTP/1.1\r\nHost: a\r\n\r\n"[..],
             &b"GET http://user@example.com/p HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
             &b"GET http://example.com:0/p HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
-            &b"CONNECT example.com:0 HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
-            &b"CONNECT example.com:080 HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
-            &b"CONNECT example.com:65536 HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
+            &b"GET http://example.com:080/p HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
+            &b"GET http://example.com:65536/p HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
             &b"GET / HTTP/1.1\r\nHost: example.com:0\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: bad^host\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: bad|host\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: bad%ZZ.com\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: [zzzz]\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: [::1:bad]\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: [v.abc]\r\n\r\n"[..],
             &b"GET / http/1.1\r\nHost: a\r\n\r\n"[..],
             &b"GET / GARBAGE\r\nHost: a\r\n\r\n"[..],
         ] {
@@ -449,12 +475,25 @@ mod tests {
 
     #[test]
     fn transfer_encoding_chunk_ext_and_trailer_compliance() {
-        let ok_ordered = b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
-        let Status::Complete(req, consumed) = parse_slice(ok_ordered).unwrap() else {
+        // Transfer-Encoding: identity is deprecated (RFC 9112 §6.3) and rejected with 400.
+        for bad_te in [
+            &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"[..],
+        ] {
+            assert_eq!(parse_slice(bad_te).err(), Some(HttpStatus::BadRequest));
+        }
+
+        // Trailers containing obs-text bytes (0x80..=0xFF) are accepted just like h1 headers.
+        let mut obs_trailer =
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Note: caf"
+                .to_vec();
+        obs_trailer.push(0xE9);
+        obs_trailer.extend_from_slice(b"\r\n\r\n");
+        let Status::Complete(req, consumed) = parse_slice(&obs_trailer).unwrap() else {
             panic!("expected complete");
         };
-        assert_eq!(req.as_request().body(), b"hello");
-        assert_eq!(consumed, ok_ordered.len());
+        assert!(req.as_request().body().is_empty());
+        assert_eq!(consumed, obs_trailer.len());
 
         let quoted_ext = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=\"a\\\"b\";flag\r\nhello\r\n0\r\nX-Sum: 1\r\n\r\n";
         let Status::Complete(req, consumed) = parse_slice(quoted_ext).unwrap() else {
@@ -981,10 +1020,23 @@ Cookie: session=abcdef; theme=dark; padding=0123456789abcdef0123456789abcdef\r\n
             );
         }
 
-        // Leading-zero > 16 hex digit DoS -> 400
-        let lz = b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n00000000000000001\r\na\r\n0\r\n\r\n";
-        assert_eq!(status(lz), Some(400));
-        assert_eq!(parse_slice(lz).err(), Some(HttpStatus::BadRequest));
+        // Leading-zero > 16 hex digit DoS -> 400 (including values like 0x10 that fit in u64)
+        for lz in [
+            &b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n00000000000000001\r\na\r\n0\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n00000000000000010\r\n0123456789abcdef\r\n0\r\n\r\n"[..],
+        ] {
+            assert_eq!(status(lz), Some(400));
+            assert_eq!(parse_slice(lz).err(), Some(HttpStatus::BadRequest));
+        }
+
+        // Exact MAX_CHUNK_LINE (1024 bytes) without CRLF returns 400 immediately rather than Partial.
+        let mut exact_chunk_line =
+            b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1;".to_vec();
+        exact_chunk_line.extend(std::iter::repeat_n(b'a', 1022));
+        assert_eq!(
+            parse_slice(&exact_chunk_line).err(),
+            Some(HttpStatus::BadRequest)
+        );
 
         // Oversized trailer section (> 8 KiB) -> 431
         let mut big_trailers =
