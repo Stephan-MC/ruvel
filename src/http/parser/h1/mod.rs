@@ -17,11 +17,12 @@ mod simd;
 
 use std::borrow::Cow;
 
-use crate::constants::{MAX_REQUEST_BODY_SIZE, REQUEST_HEADER_SIZE};
+use crate::constants::MAX_REQUEST_BODY_SIZE;
 use crate::http::Status as HttpStatus;
 use crate::http::parser::Status;
 
 pub use conn::{Conn, Frame, Request};
+use head::HeadScan;
 pub use head::{Body, Head, Span};
 
 /// One complete HTTP/1.x request parsed from an immutable byte slice via [`parse_slice`].
@@ -44,7 +45,7 @@ pub type SliceParts<'a> = (usize, Cow<'a, [u8]>);
 
 /// Parse one complete HTTP/1.x request from the leading bytes of an immutable slice `buf`,
 /// writing the parsed head into caller-provided `head` and enforcing compile-time limits
-/// from [`crate::constants`] (`REQUEST_HEADER_SIZE`, `MAX_REQUEST_BODY_SIZE`).
+/// from [`crate::constants`] (`REQUEST_LINE_SIZE`, `REQUEST_HEADER_SIZE`, `MAX_REQUEST_BODY_SIZE`).
 ///
 /// Returns `Ok(Status::Complete((head_len, body), bytes_consumed))`, `Ok(Status::Incomplete)` on
 /// partial input, or `Err(HttpStatus)` on malformed syntax or exceeded limits.
@@ -53,20 +54,9 @@ pub fn parse_slice_into<'a>(
     buf: &'a [u8],
     head: &mut Head,
 ) -> Result<Status<SliceParts<'a>>, HttpStatus> {
-    let scan_limit = buf.len().min(REQUEST_HEADER_SIZE);
-    let head_len = match head.parse_prefix_status(&buf[..scan_limit]) {
-        Ok(Some(len)) => len,
-        Ok(None) => {
-            return if buf.len() >= REQUEST_HEADER_SIZE {
-                Err(HttpStatus::RequestHeaderFieldsTooLarge)
-            } else {
-                Ok(Status::Incomplete)
-            };
-        }
-        Err(status) => {
-            head::classify_head_error(buf, status)?;
-            return Ok(Status::Incomplete);
-        }
+    let head_len = match head.parse_bounded(buf)? {
+        HeadScan::Complete(len) => len,
+        HeadScan::Incomplete { .. } => return Ok(Status::Incomplete),
     };
 
     let (body, consumed) = match head.body {
@@ -125,7 +115,7 @@ mod tests {
     use super::*;
     use crate::constants::{
         MAX_REQUEST_BODY_SIZE, MAX_REQUEST_HEADERS, REQUEST_BODY_SIZE, REQUEST_BUFFER_SIZE,
-        REQUEST_HEADER_SIZE,
+        REQUEST_HEADER_SIZE, REQUEST_LINE_SIZE,
     };
     use crate::http::Method;
     use crate::http::parser::Error;
@@ -543,32 +533,208 @@ mod tests {
 
     #[test]
     fn enforces_max_header_exact_boundary() {
-        let prefix = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Pad: ";
-        let suffix = b"\r\n\r\n";
+        let req_line = b"GET / HTTP/1.1\r\n";
+        let hdr_prefix = b"Host: localhost\r\nX-Pad: ";
+        let hdr_suffix = b"\r\n\r\n";
 
-        let exact_pad_len = REQUEST_HEADER_SIZE - prefix.len() - suffix.len();
-        let mut exact = Vec::with_capacity(REQUEST_HEADER_SIZE);
-        exact.extend_from_slice(prefix);
+        let exact_pad_len = REQUEST_HEADER_SIZE - hdr_prefix.len() - hdr_suffix.len();
+        let expected_head_len = req_line.len() + REQUEST_HEADER_SIZE;
+        let mut exact = Vec::with_capacity(expected_head_len);
+        exact.extend_from_slice(req_line);
+        exact.extend_from_slice(hdr_prefix);
         exact.extend(std::iter::repeat_n(b'a', exact_pad_len));
-        exact.extend_from_slice(suffix);
-        assert_eq!(exact.len(), REQUEST_HEADER_SIZE);
+        exact.extend_from_slice(hdr_suffix);
+        assert_eq!(exact.len(), expected_head_len);
 
         let Status::Complete(_, consumed) = parse_slice(&exact).unwrap() else {
             panic!("expected complete");
         };
-        assert_eq!(consumed, REQUEST_HEADER_SIZE);
+        assert_eq!(consumed, expected_head_len);
         assert_eq!(run(&exact, 13).unwrap().len(), 1);
 
-        let mut too_large = Vec::with_capacity(REQUEST_HEADER_SIZE + 1);
-        too_large.extend_from_slice(prefix);
+        let mut too_large = Vec::with_capacity(expected_head_len + 1);
+        too_large.extend_from_slice(req_line);
+        too_large.extend_from_slice(hdr_prefix);
         too_large.extend(std::iter::repeat_n(b'a', exact_pad_len + 1));
-        too_large.extend_from_slice(suffix);
-        assert_eq!(too_large.len(), REQUEST_HEADER_SIZE + 1);
+        too_large.extend_from_slice(hdr_suffix);
+        assert_eq!(too_large.len(), expected_head_len + 1);
         assert_eq!(
             parse_slice(&too_large).err(),
             Some(HttpStatus::RequestHeaderFieldsTooLarge)
         );
         assert_eq!(status(&too_large), Some(431));
+    }
+
+    #[test]
+    fn enforces_request_line_size_and_validates_request_line_first() {
+        // 1. 100 KB valid-token method + single header -> 501 (never 431), buffer capped at REQUEST_LINE_SIZE.
+        let mut huge_method = vec![b'A'; 100 * 1024];
+        huge_method.extend_from_slice(b" / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(
+            parse_slice(&huge_method).err(),
+            Some(HttpStatus::NotImplemented)
+        );
+        assert_eq!(
+            Head::new().parse(&huge_method).err(),
+            Some(HttpStatus::NotImplemented)
+        );
+        assert_eq!(
+            run(&huge_method, usize::MAX).err().and_then(|e| e.status()),
+            Some(HttpStatus::NotImplemented)
+        );
+        assert_eq!(status(&huge_method), Some(501));
+        {
+            let mut conn = Conn::new();
+            let mut src = Dribble {
+                data: &huge_method,
+                pos: 0,
+                step: 512,
+            };
+            let err = conn.read_request(&mut src).unwrap_err();
+            assert_eq!(err.status(), Some(HttpStatus::NotImplemented));
+            assert!(conn.buffer_capacity() <= REQUEST_LINE_SIZE.max(REQUEST_BUFFER_SIZE));
+        }
+
+        // 2. 100 KB method with invalid token byte inside REQUEST_LINE_SIZE -> 400.
+        let mut bad_huge_method = vec![b'A'; 100];
+        bad_huge_method.push(b'(');
+        bad_huge_method.extend(std::iter::repeat_n(b'A', 100 * 1024));
+        bad_huge_method.extend_from_slice(b" / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(
+            parse_slice(&bad_huge_method).err(),
+            Some(HttpStatus::BadRequest)
+        );
+        assert_eq!(
+            run(&bad_huge_method, usize::MAX)
+                .err()
+                .and_then(|e| e.status()),
+            Some(HttpStatus::BadRequest)
+        );
+        assert_eq!(status(&bad_huge_method), Some(400));
+
+        // 3. 100 KB URI + single header -> 414 URI Too Long (never 431).
+        let mut huge_uri = b"GET /".to_vec();
+        huge_uri.extend(std::iter::repeat_n(b'a', 100 * 1024));
+        huge_uri.extend_from_slice(b" HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(parse_slice(&huge_uri).err(), Some(HttpStatus::UriTooLong));
+        assert_eq!(
+            Head::new().parse(&huge_uri).err(),
+            Some(HttpStatus::UriTooLong)
+        );
+        assert_eq!(
+            run(&huge_uri, usize::MAX).err().and_then(|e| e.status()),
+            Some(HttpStatus::UriTooLong)
+        );
+        assert_eq!(status(&huge_uri), Some(414));
+        {
+            let mut conn = Conn::new();
+            let mut src = Dribble {
+                data: &huge_uri,
+                pos: 0,
+                step: 512,
+            };
+            let err = conn.read_request(&mut src).unwrap_err();
+            assert_eq!(err.status(), Some(HttpStatus::UriTooLong));
+            assert!(conn.buffer_capacity() <= REQUEST_LINE_SIZE.max(REQUEST_BUFFER_SIZE));
+        }
+
+        // 4. Exact REQUEST_LINE_SIZE + exact REQUEST_HEADER_SIZE succeeds together.
+        let line_prefix = b"GET /";
+        let line_suffix = b" HTTP/1.1\r\n";
+        let uri_pad = REQUEST_LINE_SIZE - line_prefix.len() - line_suffix.len();
+        let hdr_prefix = b"Host: localhost\r\nX-Pad: ";
+        let hdr_suffix = b"\r\n\r\n";
+        let hdr_pad = REQUEST_HEADER_SIZE - hdr_prefix.len() - hdr_suffix.len();
+
+        let mut exact_both = Vec::with_capacity(REQUEST_LINE_SIZE + REQUEST_HEADER_SIZE);
+        exact_both.extend_from_slice(line_prefix);
+        exact_both.extend(std::iter::repeat_n(b'u', uri_pad));
+        exact_both.extend_from_slice(line_suffix);
+        assert_eq!(exact_both.len(), REQUEST_LINE_SIZE);
+        exact_both.extend_from_slice(hdr_prefix);
+        exact_both.extend(std::iter::repeat_n(b'h', hdr_pad));
+        exact_both.extend_from_slice(hdr_suffix);
+        assert_eq!(exact_both.len(), REQUEST_LINE_SIZE + REQUEST_HEADER_SIZE);
+
+        let Status::Complete(_, consumed) = parse_slice(&exact_both).unwrap() else {
+            panic!("expected exact double boundary to succeed");
+        };
+        assert_eq!(consumed, REQUEST_LINE_SIZE + REQUEST_HEADER_SIZE);
+        assert_eq!(run(&exact_both, usize::MAX).unwrap().len(), 1);
+        assert_eq!(run(&exact_both, 13).unwrap().len(), 1);
+
+        // 5. Exact REQUEST_LINE_SIZE + 1 (version straddling cap) -> 414.
+        let mut line_plus_one = Vec::with_capacity(REQUEST_LINE_SIZE + 32);
+        line_plus_one.extend_from_slice(line_prefix);
+        line_plus_one.extend(std::iter::repeat_n(b'u', uri_pad + 1));
+        line_plus_one.extend_from_slice(line_suffix);
+        line_plus_one.extend_from_slice(b"Host: localhost\r\n\r\n");
+        assert_eq!(
+            parse_slice(&line_plus_one).err(),
+            Some(HttpStatus::UriTooLong)
+        );
+        assert_eq!(
+            run(&line_plus_one, usize::MAX)
+                .err()
+                .and_then(|e| e.status()),
+            Some(HttpStatus::UriTooLong)
+        );
+        assert_eq!(status(&line_plus_one), Some(414));
+
+        // 6. Exact REQUEST_LINE_SIZE + (REQUEST_HEADER_SIZE + 1) -> 431.
+        let mut hdr_plus_one = Vec::with_capacity(REQUEST_LINE_SIZE + REQUEST_HEADER_SIZE + 1);
+        hdr_plus_one.extend_from_slice(&exact_both[..REQUEST_LINE_SIZE]);
+        hdr_plus_one.extend_from_slice(hdr_prefix);
+        hdr_plus_one.extend(std::iter::repeat_n(b'h', hdr_pad + 1));
+        hdr_plus_one.extend_from_slice(hdr_suffix);
+        assert_eq!(
+            parse_slice(&hdr_plus_one).err(),
+            Some(HttpStatus::RequestHeaderFieldsTooLarge)
+        );
+        assert_eq!(
+            run(&hdr_plus_one, usize::MAX)
+                .err()
+                .and_then(|e| e.status()),
+            Some(HttpStatus::RequestHeaderFieldsTooLarge)
+        );
+        assert_eq!(status(&hdr_plus_one), Some(431));
+
+        // 7. Request-line validation always runs before header size / header syntax checks.
+        let big_hdrs = format!("Host: a\r\nX-Big: {}\r\n\r\n", "x".repeat(20 * 1024));
+        for (req, expected) in [
+            (
+                format!("PURGE / HTTP/1.1\r\n{big_hdrs}"),
+                HttpStatus::NotImplemented,
+            ),
+            (
+                format!("GET * HTTP/1.1\r\n{big_hdrs}"),
+                HttpStatus::MethodNotAllowed,
+            ),
+            (
+                "GET * HTTP/1.1\r\nHost: a\n\r\n\r\n".to_string(),
+                HttpStatus::MethodNotAllowed,
+            ),
+            (
+                format!("GET /bad#frag HTTP/1.1\r\n{big_hdrs}"),
+                HttpStatus::BadRequest,
+            ),
+            (
+                format!("GET / HTTP/2.0\r\n{big_hdrs}"),
+                HttpStatus::HttpVersionNotSupported,
+            ),
+            (
+                "GET / HTTP/2.0\r\nHost: a\n\r\n\r\n".to_string(),
+                HttpStatus::HttpVersionNotSupported,
+            ),
+        ] {
+            let bytes = req.as_bytes();
+            assert_eq!(parse_slice(bytes).err(), Some(expected));
+            assert_eq!(
+                run(bytes, usize::MAX).err().and_then(|e| e.status()),
+                Some(expected)
+            );
+            assert_eq!(status(bytes), Some(expected.code()));
+        }
     }
 
     #[test]
@@ -836,22 +1002,25 @@ Cookie: session=abcdef; theme=dark; padding=0123456789abcdef0123456789abcdef\r\n
 
     #[test]
     fn single_pass_parse_slice_matches_cold_error_and_boundary_cases() {
-        // 1. Exact REQUEST_HEADER_SIZE boundary WITH trailing Content-Length body bytes after it.
-        let prefix = b"POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nX-Pad: ";
-        let suffix = b"\r\n\r\n";
-        let pad_len = REQUEST_HEADER_SIZE - prefix.len() - suffix.len();
-        let mut exact_with_body = Vec::with_capacity(REQUEST_HEADER_SIZE + 5);
-        exact_with_body.extend_from_slice(prefix);
+        // 1. Exact REQUEST_HEADER_SIZE boundary (excluding request line) WITH trailing body bytes.
+        let req_line = b"POST /up HTTP/1.1\r\n";
+        let hdr_prefix = b"Host: x\r\nContent-Length: 5\r\nX-Pad: ";
+        let hdr_suffix = b"\r\n\r\n";
+        let pad_len = REQUEST_HEADER_SIZE - hdr_prefix.len() - hdr_suffix.len();
+        let expected_head_len = req_line.len() + REQUEST_HEADER_SIZE;
+        let mut exact_with_body = Vec::with_capacity(expected_head_len + 5);
+        exact_with_body.extend_from_slice(req_line);
+        exact_with_body.extend_from_slice(hdr_prefix);
         exact_with_body.extend(std::iter::repeat_n(b'a', pad_len));
-        exact_with_body.extend_from_slice(suffix);
-        assert_eq!(exact_with_body.len(), REQUEST_HEADER_SIZE);
+        exact_with_body.extend_from_slice(hdr_suffix);
+        assert_eq!(exact_with_body.len(), expected_head_len);
         exact_with_body.extend_from_slice(b"he\nlo");
 
         // 2. Body containing bare `\n` after valid `\r\n\r\n` succeeds without error.
         let Status::Complete(req, consumed) = parse_slice(&exact_with_body).unwrap() else {
             panic!("expected complete request at exact REQUEST_HEADER_SIZE + body");
         };
-        assert_eq!(req.raw_head.len(), REQUEST_HEADER_SIZE);
+        assert_eq!(req.raw_head.len(), expected_head_len);
         assert_eq!(req.as_request().body(), b"he\nlo");
         assert_eq!(consumed, exact_with_body.len());
 
@@ -863,18 +1032,23 @@ Cookie: session=abcdef; theme=dark; padding=0123456789abcdef0123456789abcdef\r\n
             );
         }
 
-        // 4. Incomplete vs complete HTTP/2.0 and bare LF before terminator.
+        // 4. Request-line-first validation: incomplete request line is Incomplete, while a complete
+        //    unsupported-version request line rejects immediately with 505 even before headers end.
         assert!(matches!(
-            parse_slice(b"GET / HTTP/2.0\r\nHost: a\r\n"),
+            parse_slice(b"GET / HTTP/2.0\r"),
             Ok(Status::Incomplete)
         ));
+        assert_eq!(
+            parse_slice(b"GET / HTTP/2.0\r\nHost: a\r\n").err(),
+            Some(HttpStatus::HttpVersionNotSupported)
+        );
         assert_eq!(
             parse_slice(b"GET / HTTP/2.0\r\nHost: a\r\n\r\n").err(),
             Some(HttpStatus::HttpVersionNotSupported)
         );
         assert_eq!(
             parse_slice(b"GET / HTTP/2.0\r\nHost: a\n\r\n\r\n").err(),
-            Some(HttpStatus::BadRequest)
+            Some(HttpStatus::HttpVersionNotSupported)
         );
 
         // 5. Incomplete MAX_REQUEST_HEADERS + 1 vs complete MAX_REQUEST_HEADERS + 1 (< REQUEST_HEADER_SIZE).

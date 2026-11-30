@@ -7,14 +7,15 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::constants::{
     MAX_REQUEST_BODY_SIZE, REQUEST_BODY_SIZE, REQUEST_BUFFER_SIZE, REQUEST_HEADER_SIZE,
+    REQUEST_LINE_SIZE,
 };
 use crate::http::parser::Error;
 use crate::http::{Method, Status as HttpStatus};
 
 use super::dechunk::{Dechunker, MAX_CHUNK_LINE, MAX_TRAILER};
-use super::head::{Body, Head, classify_head_error, find_head_end};
+use super::head::{Body, Head, HeadScan};
 
-const TIER_1: usize = 16 * 1024; // intermediate head buffer tier when `REQUEST_HEADER_SIZE > 16 KiB`
+const TIER_1: usize = 16 * 1024; // intermediate head buffer tier when the active head cap > 16 KiB
 const RETAIN_MAX: usize = 64 * 1024; // buffers bigger than this are shrunk when idle
 const CHUNK_SLACK: usize = MAX_CHUNK_LINE + MAX_TRAILER + 64;
 const SHRINK_THRESHOLD: usize = if REQUEST_BUFFER_SIZE > RETAIN_MAX {
@@ -25,7 +26,14 @@ const SHRINK_THRESHOLD: usize = if REQUEST_BUFFER_SIZE > RETAIN_MAX {
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Head,
+    /// Parsing the request head.
+    /// - `line_len`: `0` while still reading the request line; once `\r\n` arrives and validates,
+    ///   holds the byte offset where headers begin.
+    /// - `scanned`: bytes of `buf[pos..]` already scanned for `\r\n` / `\r\n\r\n`.
+    Head {
+        line_len: usize,
+        scanned: usize,
+    },
     /// `need` = `head_len + body_len`, counted from `pos`.
     Body {
         head_len: usize,
@@ -55,9 +63,6 @@ pub struct Conn {
     /// end of valid bytes
     filled: usize,
 
-    // bytes of buf[pos..] already searched for the head terminator
-    scanned: usize,
-
     phase: Phase,
     pending_100_continue: bool,
     head: Head,
@@ -76,8 +81,10 @@ impl Conn {
             buf: vec![0u8; REQUEST_BUFFER_SIZE], // calloc: pages are not touched until used
             pos: 0,
             filled: 0,
-            scanned: 0,
-            phase: Phase::Head,
+            phase: Phase::Head {
+                line_len: 0,
+                scanned: 0,
+            },
             pending_100_continue: false,
             head: Head::new(),
         }
@@ -114,7 +121,7 @@ impl Conn {
     pub fn try_next_request(&mut self) -> Result<Option<Frame>, HttpStatus> {
         loop {
             match self.phase {
-                Phase::Head => {
+                Phase::Head { .. } => {
                     if self.try_head()? {
                         continue;
                     }
@@ -151,14 +158,19 @@ impl Conn {
     /// before calling [`Conn::fill`] or [`Conn::fill_async`].
     pub fn prepare_read(&mut self) {
         match self.phase {
-            Phase::Head => {
+            Phase::Head { line_len, .. } => {
                 if self.filled == self.buf.len() {
                     // Out of room. If a consumed prefix exists, compacting is enough;
-                    // otherwise climb toward REQUEST_HEADER_SIZE.
+                    // otherwise climb toward the active stage cap (request line or headers).
                     let want = if self.pos > 0 {
                         self.buf.len()
                     } else {
-                        next_tier(self.buf.len())
+                        let cap = if line_len == 0 {
+                            REQUEST_LINE_SIZE
+                        } else {
+                            line_len + REQUEST_HEADER_SIZE
+                        };
+                        next_tier(self.buf.len(), cap)
                     };
                     self.reserve(want);
                 }
@@ -203,7 +215,7 @@ impl Conn {
             }
             self.prepare_read();
             if self.fill(r)? == 0 {
-                return if matches!(self.phase, Phase::Head) && self.filled == self.pos {
+                return if matches!(self.phase, Phase::Head { .. }) && self.filled == self.pos {
                     Ok(None)
                 } else {
                     Err(Error::Eof)
@@ -225,7 +237,7 @@ impl Conn {
             }
             self.prepare_read();
             if self.fill_async(r).await? == 0 {
-                return if matches!(self.phase, Phase::Head) && self.filled == self.pos {
+                return if matches!(self.phase, Phase::Head { .. }) && self.filled == self.pos {
                     Ok(None)
                 } else {
                     Err(Error::Eof)
@@ -254,43 +266,38 @@ impl Conn {
     /// Returns whether the phase changed.
     ///
     /// On the first read (`scanned == 0`), executes a single-pass SIMD/scalar parse directly
-    /// via [`Head::parse_prefix_status`]. Only if the head spans multiple reads or errors
-    /// does it use incremental [`find_head_end`] scanning / error classification.
+    /// via [`Head::parse_bounded`]. Only if the head spans multiple reads does it resume
+    /// incremental two-stage framing via [`Head::parse_fragmented`].
     fn try_head(&mut self) -> Result<bool, HttpStatus> {
         let data = &self.buf[self.pos..self.filled];
         if data.is_empty() {
             return Ok(false);
         }
-        let scan_limit = data.len().min(REQUEST_HEADER_SIZE);
+        let Phase::Head {
+            mut line_len,
+            mut scanned,
+        } = self.phase
+        else {
+            return Ok(false);
+        };
 
-        let head_len = if self.scanned == 0 {
-            match self.head.parse_prefix_status(&data[..scan_limit]) {
-                Ok(Some(len)) => len,
-                Ok(None) => {
-                    if data.len() >= REQUEST_HEADER_SIZE {
-                        return Err(HttpStatus::RequestHeaderFieldsTooLarge);
-                    }
-                    self.scanned = scan_limit;
-                    return Ok(false);
-                }
-                Err(status) => {
-                    self.scanned = classify_head_error(data, status)?;
+        let head_len = if scanned == 0 {
+            match self.head.parse_bounded(data)? {
+                HeadScan::Complete(len) => len,
+                HeadScan::Incomplete { line_len, scanned } => {
+                    self.phase = Phase::Head { line_len, scanned };
                     return Ok(false);
                 }
             }
         } else {
-            match find_head_end(&data[..scan_limit], self.scanned) {
-                Err(()) => return Err(HttpStatus::BadRequest),
-                Ok(None) => {
-                    if data.len() >= REQUEST_HEADER_SIZE {
-                        return Err(HttpStatus::RequestHeaderFieldsTooLarge);
-                    }
-                    self.scanned = scan_limit;
+            match self
+                .head
+                .parse_fragmented(data, &mut line_len, &mut scanned)?
+            {
+                Some(len) => len,
+                None => {
+                    self.phase = Phase::Head { line_len, scanned };
                     return Ok(false);
-                }
-                Ok(Some(len)) => {
-                    self.head.parse(&data[..len])?;
-                    len
                 }
             }
         };
@@ -373,9 +380,11 @@ impl Conn {
     /// Drops the request. Pipelined bytes already read stay for the next call.
     pub fn consume(&mut self, f: Frame) {
         self.pos += f.head_len + f.body_len;
-        self.scanned = 0;
         self.pending_100_continue = false;
-        self.phase = Phase::Head;
+        self.phase = Phase::Head {
+            line_len: 0,
+            scanned: 0,
+        };
         let unread = self.filled - self.pos;
         if unread == 0 {
             self.pos = 0;
@@ -392,12 +401,8 @@ impl Conn {
     }
 }
 
-fn next_tier(len: usize) -> usize {
-    let t = if len < TIER_1 {
-        TIER_1.min(REQUEST_HEADER_SIZE)
-    } else {
-        REQUEST_HEADER_SIZE
-    };
+fn next_tier(len: usize, cap: usize) -> usize {
+    let t = if len < TIER_1 { TIER_1.min(cap) } else { cap };
     t.max(len + 1)
 }
 
