@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.16.0...ruvel-v0.17.0) (2026-11-30)
+
+
+### Features
+
+* **http:** remove Method::Other and harden HTTP/1.x parser ([fc3c413](https://github.com/Stephan-MC/ruvel/commit/fc3c41335142d15d2c3bf2e028e8205deab96ab0))
+
 ## [0.16.0](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.15.0...ruvel-v0.16.0) (2026-11-25)
 
 
