@@ -22,7 +22,7 @@ use crate::http::Status as HttpStatus;
 use crate::http::parser::Status;
 
 pub use conn::{Conn, Frame, Request};
-pub use head::{Body, Head, Method, Span};
+pub use head::{Body, Head, Span};
 
 /// One complete HTTP/1.x request parsed from an immutable byte slice via [`parse_slice`].
 pub struct SliceRequest<'a> {
@@ -63,7 +63,10 @@ pub fn parse_slice_into<'a>(
                 Ok(Status::Incomplete)
             };
         }
-        Err(status) => return classify_head_error(buf, status),
+        Err(status) => {
+            head::classify_head_error(buf, status)?;
+            return Ok(Status::Incomplete);
+        }
     };
 
     let (body, consumed) = match head.body {
@@ -91,32 +94,6 @@ pub fn parse_slice_into<'a>(
     };
 
     Ok(Status::Complete((head_len, body), consumed))
-}
-
-#[cold]
-#[inline(never)]
-fn classify_head_error<'a>(
-    buf: &[u8],
-    status: HttpStatus,
-) -> Result<Status<SliceParts<'a>>, HttpStatus> {
-    let scan_limit = buf.len().min(REQUEST_HEADER_SIZE);
-    match head::find_head_end(&buf[..scan_limit], 0) {
-        Err(()) => Err(HttpStatus::BadRequest),
-        Ok(None) => {
-            if buf.len() >= REQUEST_HEADER_SIZE {
-                Err(HttpStatus::RequestHeaderFieldsTooLarge)
-            } else {
-                Ok(Status::Incomplete)
-            }
-        }
-        Ok(Some(len)) => {
-            if len > REQUEST_HEADER_SIZE {
-                Err(HttpStatus::RequestHeaderFieldsTooLarge)
-            } else {
-                Err(status)
-            }
-        }
-    }
 }
 
 /// Parse one complete HTTP/1.x request from the leading bytes of an immutable slice `buf`,
@@ -150,6 +127,7 @@ mod tests {
         MAX_REQUEST_BODY_SIZE, MAX_REQUEST_HEADERS, REQUEST_BODY_SIZE, REQUEST_BUFFER_SIZE,
         REQUEST_HEADER_SIZE,
     };
+    use crate::http::Method;
     use crate::http::parser::Error;
 
     /// Hands out at most `step` bytes per read(): worst-case TCP fragmentation.

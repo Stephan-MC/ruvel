@@ -9,7 +9,7 @@ pub enum Version {
 }
 
 impl Version {
-    /// Convert an HTTP/1.`minor` version number into [`HttpVersion`].
+    /// Convert an HTTP/1.`minor` version number into [`Version`].
     #[inline]
     pub const fn from_h1_minor(minor: u8) -> Self {
         match minor {

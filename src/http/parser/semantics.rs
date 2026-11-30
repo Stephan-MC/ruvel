@@ -1,5 +1,4 @@
-//! Protocol-independent RFC 9110 / RFC 9112 byte tables and semantic validators
-//! shared across HTTP/1.x, HTTP/2, and HTTP/3 parsers.
+//! RFC 9110 / RFC 9112 byte lookup tables and semantic validators.
 
 /// RFC 9110 §5.6.2 `tchar` lookup table (1 = valid tchar, 0 = invalid).
 pub(crate) const TOKEN_MAP: [u8; 256] = const {

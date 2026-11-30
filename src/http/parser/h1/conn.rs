@@ -8,13 +8,13 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::constants::{
     MAX_REQUEST_BODY_SIZE, REQUEST_BODY_SIZE, REQUEST_BUFFER_SIZE, REQUEST_HEADER_SIZE,
 };
-use crate::http::Status as HttpStatus;
 use crate::http::parser::Error;
+use crate::http::{Method, Status as HttpStatus};
 
 use super::dechunk::{Dechunker, MAX_CHUNK_LINE, MAX_TRAILER};
-use super::head::{Body, Head, Method, find_head_end};
+use super::head::{Body, Head, classify_head_error, find_head_end};
 
-const TIER_1: usize = 16 * 1024; // head buffer tier between `initial` and `REQUEST_HEADER_SIZE`
+const TIER_1: usize = 16 * 1024; // intermediate head buffer tier when `REQUEST_HEADER_SIZE > 16 KiB`
 const RETAIN_MAX: usize = 64 * 1024; // buffers bigger than this are shrunk when idle
 const CHUNK_SLACK: usize = MAX_CHUNK_LINE + MAX_TRAILER + 64;
 const SHRINK_THRESHOLD: usize = if REQUEST_BUFFER_SIZE > RETAIN_MAX {
@@ -60,7 +60,7 @@ pub struct Conn {
 
     phase: Phase,
     pending_100_continue: bool,
-    pub head: Head,
+    head: Head,
 }
 
 impl Default for Conn {
@@ -154,7 +154,7 @@ impl Conn {
             Phase::Head => {
                 if self.filled == self.buf.len() {
                     // Out of room. If a consumed prefix exists, compacting is enough;
-                    // otherwise climb a tier (initial -> 16 KiB -> REQUEST_HEADER_SIZE).
+                    // otherwise climb toward REQUEST_HEADER_SIZE.
                     let want = if self.pos > 0 {
                         self.buf.len()
                     } else {
@@ -274,24 +274,8 @@ impl Conn {
                     return Ok(false);
                 }
                 Err(status) => {
-                    return match find_head_end(&data[..scan_limit], 0) {
-                        Err(()) => Err(HttpStatus::BadRequest),
-                        Ok(None) => {
-                            if data.len() >= REQUEST_HEADER_SIZE {
-                                Err(HttpStatus::RequestHeaderFieldsTooLarge)
-                            } else {
-                                self.scanned = scan_limit;
-                                Ok(false)
-                            }
-                        }
-                        Ok(Some(len)) => {
-                            if len > REQUEST_HEADER_SIZE {
-                                Err(HttpStatus::RequestHeaderFieldsTooLarge)
-                            } else {
-                                Err(status)
-                            }
-                        }
-                    };
+                    self.scanned = classify_head_error(data, status)?;
+                    return Ok(false);
                 }
             }
         } else {
@@ -305,9 +289,6 @@ impl Conn {
                     return Ok(false);
                 }
                 Ok(Some(len)) => {
-                    if len > REQUEST_HEADER_SIZE {
-                        return Err(HttpStatus::RequestHeaderFieldsTooLarge);
-                    }
                     self.head.parse(&data[..len])?;
                     len
                 }
