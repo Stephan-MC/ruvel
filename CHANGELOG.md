@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.3](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.18.2...ruvel-v0.18.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* **http:** separate pure HTTP/1.x parsing from server validation and extract http::server ([e56379d](https://github.com/Stephan-MC/ruvel/commit/e56379d58a10184a002b8d24f4d495fc06c51c71))
+
 ## [0.18.2](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.18.1...ruvel-v0.18.2) (2026-11-30)
 
 
