@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::into_middleware::{IntoMiddleware, MiddlewareOp};
-use super::route::{HandlerFn, Route, is_valid_param_name, join_route_path};
+use super::path::{is_valid_param_name, join_route_path};
+use super::route::{HandlerFn, Route};
 use super::router::Router;
 use crate::contracts::support::Responsable;
 use crate::http::{Controller, Method};

@@ -262,14 +262,90 @@ async fn test_root_and_trailing_slash_variants() {
         router.dispatch(Request::new(Method::Get, "/*")).await.body,
         b"slash-star-get"
     );
+    for method in [
+        Method::Get,
+        Method::Post,
+        Method::Head,
+        Method::Put,
+        Method::Patch,
+        Method::Delete,
+        Method::Trace,
+        Method::Connect,
+    ] {
+        assert_eq!(
+            router
+                .dispatch(Request::new(method, "*"))
+                .await
+                .status
+                .code(),
+            400,
+            "method={method} on `*` must return 400"
+        );
+    }
+
+    // Even when no `OPTIONS *` route is registered, non-OPTIONS requests on `*` return 400.
+    let empty_router = Router::new();
     assert_eq!(
-        router
+        empty_router
             .dispatch(Request::new(Method::Get, "*"))
             .await
             .status
             .code(),
-        405
+        400
     );
+    assert_eq!(
+        empty_router
+            .dispatch(Request::new(Method::Options, "*"))
+            .await
+            .status
+            .code(),
+        404
+    );
+}
+
+#[test]
+#[should_panic(expected = "only supported for the OPTIONS method")]
+fn test_asterisk_route_rejects_get_registration() {
+    let mut router = Router::new();
+    router.get("*", |_req| async { "bad" });
+}
+
+#[test]
+#[should_panic(expected = "only supported for the OPTIONS method")]
+fn test_asterisk_route_rejects_any_registration() {
+    let mut router = Router::new();
+    router.any("*", |_req| async { "bad" });
+}
+
+#[test]
+#[should_panic(expected = "CONNECT method is not supported")]
+fn test_connect_route_registration_panics() {
+    let mut router = Router::new();
+    router.r#match(&[Method::Connect], "/tunnel", |_req| async { "bad" });
+}
+
+#[tokio::test]
+async fn test_connect_dispatch_returns_405_and_asterisk_returns_400() {
+    let mut router = Router::new();
+    router.get("/hello", |_req| async { "ok" });
+
+    let unmatched = router
+        .dispatch(Request::new(Method::Connect, "/unknown"))
+        .await;
+    assert_eq!(unmatched.status.code(), 405);
+    assert_eq!(
+        unmatched.headers.get("Allow"),
+        Some("GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE")
+    );
+
+    let on_existing_path = router
+        .dispatch(Request::new(Method::Connect, "/hello"))
+        .await;
+    assert_eq!(on_existing_path.status.code(), 405);
+    assert_eq!(on_existing_path.headers.get("Allow"), Some("GET"));
+
+    let on_asterisk = router.dispatch(Request::new(Method::Connect, "*")).await;
+    assert_eq!(on_asterisk.status.code(), 400);
 }
 
 #[test]
