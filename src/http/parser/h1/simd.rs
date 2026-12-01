@@ -11,8 +11,8 @@ use crate::http::Status as HttpStatus;
 
 use super::head::{
     ParseStatus, ParsedHead, SpanSink, TOKEN_MAP, URI_MAP, consume_crlf, parse_method,
-    parse_version, scan_header_name_scalar, scan_header_value_scalar, skip_colon_and_ows, span,
-    trim_trailing_ows, validate_target,
+    parse_target, parse_version, scan_header_name_scalar, scan_header_value_scalar,
+    skip_colon_and_ows, span, trim_trailing_ows,
 };
 
 /// Nibble lookup tables for RFC 9110 `tchar` validation via `vpshufb`.
@@ -143,12 +143,12 @@ pub(crate) unsafe fn parse_request_avx512(
         ptr = unsafe { ptr.add(1) }; // skip ' '
     }
 
-    // 3. Version + strict CRLF + request-target semantics (validated before headers)
+    // 3. Version + strict CRLF + request-target syntax
     let (version, next_ptr) = match unsafe { parse_version(ptr, line_end)? } {
         Some(v) => v,
         None => return Ok(ParseStatus::Partial),
     };
-    let (path, query, authority) = validate_target(buf, path_start_off, path_end_off, method)?;
+    let (target_form, path, query, authority) = parse_target(buf, path_start_off, path_end_off)?;
 
     // 4. Headers (bounded by REQUEST_HEADER_SIZE excluding the request line)
     let rem = unsafe { end.offset_from(next_ptr) as usize };
@@ -158,6 +158,7 @@ pub(crate) unsafe fn parse_request_avx512(
             let consumed = unsafe { final_ptr.offset_from(base) as usize };
             Ok(ParseStatus::Complete(ParsedHead {
                 method,
+                target_form,
                 target: span(path_start_off, path_end_off),
                 path,
                 query,
@@ -447,12 +448,12 @@ pub(crate) unsafe fn parse_request_avx2(
         ptr = unsafe { ptr.add(1) }; // skip ' '
     }
 
-    // 3. Version + strict CRLF + request-target semantics (validated before headers)
+    // 3. Version + strict CRLF + request-target syntax
     let (version, next_ptr) = match unsafe { parse_version(ptr, line_end)? } {
         Some(v) => v,
         None => return Ok(ParseStatus::Partial),
     };
-    let (path, query, authority) = validate_target(buf, path_start_off, path_end_off, method)?;
+    let (target_form, path, query, authority) = parse_target(buf, path_start_off, path_end_off)?;
 
     // 4. Headers (bounded by REQUEST_HEADER_SIZE excluding the request line)
     let rem = unsafe { end.offset_from(next_ptr) as usize };
@@ -462,6 +463,7 @@ pub(crate) unsafe fn parse_request_avx2(
             let consumed = unsafe { final_ptr.offset_from(base) as usize };
             Ok(ParseStatus::Complete(ParsedHead {
                 method,
+                target_form,
                 target: span(path_start_off, path_end_off),
                 path,
                 query,
@@ -779,12 +781,12 @@ pub(crate) unsafe fn parse_request_sse2(
         ptr = unsafe { ptr.add(1) };
     }
 
-    // 3. Version + strict CRLF + request-target semantics (validated before headers)
+    // 3. Version + strict CRLF + request-target syntax
     let (version, next_ptr) = match unsafe { parse_version(ptr, line_end)? } {
         Some(v) => v,
         None => return Ok(ParseStatus::Partial),
     };
-    let (path, query, authority) = validate_target(buf, path_start_off, path_end_off, method)?;
+    let (target_form, path, query, authority) = parse_target(buf, path_start_off, path_end_off)?;
 
     // 4. Headers (bounded by REQUEST_HEADER_SIZE excluding the request line)
     let rem = unsafe { end.offset_from(next_ptr) as usize };
@@ -794,6 +796,7 @@ pub(crate) unsafe fn parse_request_sse2(
             let consumed = unsafe { final_ptr.offset_from(base) as usize };
             Ok(ParseStatus::Complete(ParsedHead {
                 method,
+                target_form,
                 target: span(path_start_off, path_end_off),
                 path,
                 query,

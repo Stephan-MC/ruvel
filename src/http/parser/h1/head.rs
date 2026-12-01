@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use crate::constants::{MAX_REQUEST_HEADERS, REQUEST_HEADER_SIZE, REQUEST_LINE_SIZE};
 use crate::http::Method;
 use crate::http::Status as HttpStatus;
-use crate::http::parser::semantics;
+use crate::http::parser::syntax;
 
 #[cfg(target_arch = "x86_64")]
 mod cpu_tier {
@@ -166,14 +166,71 @@ impl<'a> SpanSink<'a> {
     }
 }
 
+/// Method extracted syntactically from the HTTP request line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParsedMethod {
+    Standard(Method),
+    /// Non-standard `1*tchar` method token located at [`Span`] in the raw request head.
+    Extension(Span),
+}
+
+impl ParsedMethod {
+    #[inline]
+    pub const fn as_standard(self) -> Option<Method> {
+        match self {
+            Self::Standard(m) => Some(m),
+            Self::Extension(_) => None,
+        }
+    }
+}
+
+/// RFC 9112 §3.2 `request-target` syntactic form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetForm {
+    Origin,
+    Absolute,
+    Asterisk,
+    Authority,
+}
+
+/// Syntactically parsed wire HTTP version (`HTTP/major.minor` or `HTTP/major`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireVersion {
+    pub major: u8,
+    pub minor: u8,
+}
+
+/// Compile-time policy hook separating pure HTTP/1.x wire syntax parsing from server protocol policy.
+pub(crate) trait HeadPolicy {
+    #[inline(always)]
+    fn validate_request_line(
+        _raw: &[u8],
+        _method: ParsedMethod,
+        _target_form: TargetForm,
+        _version: WireVersion,
+    ) -> Result<(), HttpStatus> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn validate_head(_raw: &[u8], _head: &Head) -> Result<(), HttpStatus> {
+        Ok(())
+    }
+}
+
+/// Zero-overhead pure parser policy (no server-level method, version, target-form, Host, or Expect rejections).
+pub(crate) struct PurePolicy;
+impl HeadPolicy for PurePolicy {}
+
 /// Raw offsets returned by the SIMD/scalar request-head scanner.
 pub(crate) struct ParsedHead {
-    pub method: Method,
+    pub method: ParsedMethod,
+    pub target_form: TargetForm,
     pub target: Span,
     pub path: Span,
     pub query: Span,
     pub authority: Option<Span>,
-    pub version: u8,
+    pub version: WireVersion,
     pub headers_len: usize,
     pub consumed: usize,
 }
@@ -187,10 +244,10 @@ pub(crate) enum HeadScan {
     Incomplete { line_len: usize, scanned: usize },
 }
 
-// RFC 9110 tchar lookup table shared with `http::Method` (1 = valid tchar, 0 = invalid).
-pub(crate) use crate::http::parser::semantics::TOKEN_MAP;
+// RFC 9110 tchar lookup table shared across header/method/chunk scanners (1 = valid tchar, 0 = invalid).
+pub(crate) use crate::http::parser::syntax::TOKEN_MAP;
 
-// Fast request-target byte table (`0x21..=0x7E`); semantic URI rules are enforced after scanning.
+// Fast request-target byte table (`0x21..=0x7E`); target-form rules are applied after scanning.
 pub(crate) const URI_MAP: [u8; 256] = const {
     let mut map = [0u8; 256];
     let mut i = 0x21usize;
@@ -225,7 +282,7 @@ const ORIGIN_CLASS: [u8; 256] = const {
     let mut i = 0usize;
     while i < 256 {
         let b = i as u8;
-        if !semantics::is_valid_uri_byte(b) {
+        if !syntax::is_valid_uri_byte(b) {
             t[i] = 3;
         } else if b == b'?' {
             t[i] = 1;
@@ -238,12 +295,15 @@ const ORIGIN_CLASS: [u8; 256] = const {
 };
 
 /// Fast-path HTTP method parser using little-endian unaligned word loads (with scalar fallback).
-/// Returns `(Method, ptr_after_space)`.
+///
+/// Caller must pass `base` at the start of the request line (`offset 0`).
+/// Returns `(ParsedMethod, ptr_after_space)`.
 #[inline(always)]
 pub(crate) unsafe fn parse_method(
-    mut ptr: *const u8,
+    base: *const u8,
     end: *const u8,
-) -> Result<Option<(Method, *const u8)>, HttpStatus> {
+) -> Result<Option<(ParsedMethod, *const u8)>, HttpStatus> {
+    let mut ptr = base;
     #[cfg(target_endian = "little")]
     {
         let rem = unsafe { end.offset_from(ptr) as usize };
@@ -251,43 +311,66 @@ pub(crate) unsafe fn parse_method(
             let word = unsafe { (ptr as *const u64).read_unaligned() };
             let w4 = word as u32;
             if w4 == u32::from_le_bytes(*b"GET ") {
-                return Ok(Some((Method::Get, unsafe { ptr.add(4) })));
+                return Ok(Some((ParsedMethod::Standard(Method::Get), unsafe {
+                    ptr.add(4)
+                })));
             }
             if (word & 0x00FF_FFFF_FFFF) == u64::from_le_bytes(*b"POST \0\0\0") {
-                return Ok(Some((Method::Post, unsafe { ptr.add(5) })));
+                return Ok(Some((ParsedMethod::Standard(Method::Post), unsafe {
+                    ptr.add(5)
+                })));
             }
             if w4 == u32::from_le_bytes(*b"PUT ") {
-                return Ok(Some((Method::Put, unsafe { ptr.add(4) })));
+                return Ok(Some((ParsedMethod::Standard(Method::Put), unsafe {
+                    ptr.add(4)
+                })));
             }
             if (word & 0x00FF_FFFF_FFFF) == u64::from_le_bytes(*b"HEAD \0\0\0") {
-                return Ok(Some((Method::Head, unsafe { ptr.add(5) })));
+                return Ok(Some((ParsedMethod::Standard(Method::Head), unsafe {
+                    ptr.add(5)
+                })));
             }
             if (word & 0x00FF_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"DELETE \0") {
-                return Ok(Some((Method::Delete, unsafe { ptr.add(7) })));
+                return Ok(Some((ParsedMethod::Standard(Method::Delete), unsafe {
+                    ptr.add(7)
+                })));
             }
             if word == u64::from_le_bytes(*b"OPTIONS ") {
-                return Ok(Some((Method::Options, unsafe { ptr.add(8) })));
+                return Ok(Some((ParsedMethod::Standard(Method::Options), unsafe {
+                    ptr.add(8)
+                })));
             }
             if (word & 0x0000_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"PATCH \0\0") {
-                return Ok(Some((Method::Patch, unsafe { ptr.add(6) })));
+                return Ok(Some((ParsedMethod::Standard(Method::Patch), unsafe {
+                    ptr.add(6)
+                })));
             }
             if (word & 0x0000_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"TRACE \0\0") {
-                return Ok(Some((Method::Trace, unsafe { ptr.add(6) })));
+                return Ok(Some((ParsedMethod::Standard(Method::Trace), unsafe {
+                    ptr.add(6)
+                })));
+            }
+            if word == u64::from_le_bytes(*b"CONNECT ") {
+                return Ok(Some((ParsedMethod::Standard(Method::Connect), unsafe {
+                    ptr.add(8)
+                })));
             }
         }
     }
 
-    let start = ptr;
     while ptr < end {
         let b = unsafe { *ptr };
         if b == b' ' {
-            if ptr == start {
+            if ptr == base {
                 return Err(HttpStatus::BadRequest);
             }
-            let slice =
-                unsafe { core::slice::from_raw_parts(start, ptr.offset_from(start) as usize) };
-            let method = Method::from_bytes(slice)?;
-            return Ok(Some((method, unsafe { ptr.add(1) })));
+            let len = unsafe { ptr.offset_from(base) as usize };
+            let slice = unsafe { core::slice::from_raw_parts(base, len) };
+            let parsed = match Method::from_bytes(slice) {
+                Some(m) => ParsedMethod::Standard(m),
+                None => ParsedMethod::Extension(span(0, len)),
+            };
+            return Ok(Some((parsed, unsafe { ptr.add(1) })));
         }
         if TOKEN_MAP[b as usize] == 0 {
             return Err(HttpStatus::BadRequest);
@@ -333,12 +416,12 @@ fn is_valid_version_prefix(s: &[u8]) -> bool {
     s[8] == b'\r'
 }
 
-/// Strict HTTP version parser (`"HTTP/1.1\r\n"` or `"HTTP/1.0\r\n"`).
+/// Syntactic HTTP version parser (`HTTP/<d>.<d>\r\n` or `HTTP/2\r\n` / `HTTP/3\r\n`).
 #[inline(always)]
 pub(crate) unsafe fn parse_version(
     ptr: *const u8,
     end: *const u8,
-) -> Result<Option<(u8, *const u8)>, HttpStatus> {
+) -> Result<Option<(WireVersion, *const u8)>, HttpStatus> {
     const CRLF: u16 = u16::from_ne_bytes(*b"\r\n");
     let rem = unsafe { end.offset_from(ptr) as usize };
     if rem >= 10 {
@@ -346,10 +429,14 @@ pub(crate) unsafe fn parse_version(
         let crlf = unsafe { (ptr.add(8) as *const u16).read_unaligned() };
         if crlf == CRLF {
             if v8 == u64::from_ne_bytes(*b"HTTP/1.1") {
-                return Ok(Some((1, unsafe { ptr.add(10) })));
+                return Ok(Some((WireVersion { major: 1, minor: 1 }, unsafe {
+                    ptr.add(10)
+                })));
             }
             if v8 == u64::from_ne_bytes(*b"HTTP/1.0") {
-                return Ok(Some((0, unsafe { ptr.add(10) })));
+                return Ok(Some((WireVersion { major: 1, minor: 0 }, unsafe {
+                    ptr.add(10)
+                })));
             }
         }
     }
@@ -361,26 +448,52 @@ pub(crate) unsafe fn parse_version(
 unsafe fn parse_version_cold(
     ptr: *const u8,
     rem: usize,
-) -> Result<Option<(u8, *const u8)>, HttpStatus> {
+) -> Result<Option<(WireVersion, *const u8)>, HttpStatus> {
     let s = unsafe { core::slice::from_raw_parts(ptr, rem) };
 
-    if matches!(
-        s.get(..10),
-        Some([
+    if let Some(
+        &[
             b'H',
             b'T',
             b'T',
             b'P',
             b'/',
-            b'0'..=b'9',
+            d1 @ b'0'..=b'9',
             b'.',
-            b'0'..=b'9',
+            d2 @ b'0'..=b'9',
             b'\r',
-            b'\n'
-        ])
-    ) || matches!(s.get(..8), Some(b"HTTP/2\r\n" | b"HTTP/3\r\n"))
+            b'\n',
+        ],
+    ) = s.get(..10)
     {
-        return Err(HttpStatus::HttpVersionNotSupported);
+        return Ok(Some((
+            WireVersion {
+                major: d1 - b'0',
+                minor: d2 - b'0',
+            },
+            unsafe { ptr.add(10) },
+        )));
+    }
+    if let Some(
+        &[
+            b'H',
+            b'T',
+            b'T',
+            b'P',
+            b'/',
+            d @ (b'2' | b'3'),
+            b'\r',
+            b'\n',
+        ],
+    ) = s.get(..8)
+    {
+        return Ok(Some((
+            WireVersion {
+                major: d - b'0',
+                minor: 0,
+            },
+            unsafe { ptr.add(8) },
+        )));
     }
 
     if rem < 10 && is_valid_version_prefix(s) {
@@ -575,19 +688,20 @@ unsafe fn parse_headers_scalar(
 
 enum LineParse {
     Complete {
-        method: Method,
+        method: ParsedMethod,
+        target_form: TargetForm,
         target: Span,
         path: Span,
         query: Span,
         authority: Option<Span>,
-        version: u8,
+        version: WireVersion,
         next_off: usize,
     },
     PartialMethod,
     PartialTargetOrVersion,
 }
 
-/// Scalar HTTP/1.x request-line parser (`METHOD SP target SP HTTP/1.x\r\n` + target validation).
+/// Scalar HTTP/1.x request-line parser (`METHOD SP request-target SP HTTP/x.y\r\n` + syntactic target parsing).
 ///
 /// Shared by `parse_request_scalar`, `validate_request_line`, and `classify_oversized_request_line`.
 #[inline]
@@ -637,10 +751,11 @@ unsafe fn parse_request_line_scalar(buf: &[u8]) -> Result<LineParse, HttpStatus>
         None => return Ok(LineParse::PartialTargetOrVersion),
     };
 
-    let (path, query, authority) = validate_target(buf, path_start_off, path_end_off, method)?;
+    let (target_form, path, query, authority) = parse_target(buf, path_start_off, path_end_off)?;
     let next_off = unsafe { next_ptr.offset_from(base) as usize };
     Ok(LineParse::Complete {
         method,
+        target_form,
         target: span(path_start_off, path_end_off),
         path,
         query,
@@ -657,17 +772,27 @@ unsafe fn parse_request_scalar(
     sink: &mut SpanSink<'_>,
 ) -> Result<ParseStatus<ParsedHead>, HttpStatus> {
     let line_limit = buf.len().min(REQUEST_LINE_SIZE);
-    let (method, target, path, query, authority, version, next_off) =
+    let (method, target_form, target, path, query, authority, version, next_off) =
         match unsafe { parse_request_line_scalar(&buf[..line_limit])? } {
             LineParse::Complete {
                 method,
+                target_form,
                 target,
                 path,
                 query,
                 authority,
                 version,
                 next_off,
-            } => (method, target, path, query, authority, version, next_off),
+            } => (
+                method,
+                target_form,
+                target,
+                path,
+                query,
+                authority,
+                version,
+                next_off,
+            ),
             LineParse::PartialMethod | LineParse::PartialTargetOrVersion => {
                 return Ok(ParseStatus::Partial);
             }
@@ -682,6 +807,7 @@ unsafe fn parse_request_scalar(
             let consumed = unsafe { final_ptr.offset_from(base) as usize };
             Ok(ParseStatus::Complete(ParsedHead {
                 method,
+                target_form,
                 target,
                 path,
                 query,
@@ -797,9 +923,15 @@ pub(crate) fn find_head_end(data: &[u8], from: usize) -> Result<Option<usize>, (
 /// Validate a complete `\r\n`-terminated request line (`<= REQUEST_LINE_SIZE`).
 #[cold]
 #[inline(never)]
-fn validate_request_line(line: &[u8]) -> Result<(), HttpStatus> {
+fn validate_request_line<P: HeadPolicy>(line: &[u8]) -> Result<(), HttpStatus> {
     match unsafe { parse_request_line_scalar(line)? } {
-        LineParse::Complete { next_off, .. } if next_off == line.len() => Ok(()),
+        LineParse::Complete {
+            method,
+            target_form,
+            version,
+            next_off,
+            ..
+        } if next_off == line.len() => P::validate_request_line(line, method, target_form, version),
         _ => Err(HttpStatus::BadRequest),
     }
 }
@@ -821,7 +953,7 @@ fn classify_oversized_request_line(prefix: &[u8]) -> HttpStatus {
 /// 2. Header section up to `REQUEST_HEADER_SIZE`, starting at `line_len`.
 #[cold]
 #[inline(never)]
-fn advance_head_framing(
+fn advance_head_framing<P: HeadPolicy>(
     data: &[u8],
     line_len: &mut usize,
     scanned: &mut usize,
@@ -838,7 +970,7 @@ fn advance_head_framing(
                 return Ok(None);
             }
             Ok(Some(end)) => {
-                validate_request_line(&data[..end])?;
+                validate_request_line::<P>(&data[..end])?;
                 *line_len = end;
                 *scanned = end;
             }
@@ -861,13 +993,16 @@ fn advance_head_framing(
     }
 }
 
-/// Cold classification path for `Head::parse_bounded` on partial or syntactically failed heads.
+/// Cold classification path for `Head::parse_bounded_with` on partial or syntactically failed heads.
 #[cold]
 #[inline(never)]
-fn classify_cold(data: &[u8], err: Option<HttpStatus>) -> Result<HeadScan, HttpStatus> {
+fn classify_cold<P: HeadPolicy>(
+    data: &[u8],
+    err: Option<HttpStatus>,
+) -> Result<HeadScan, HttpStatus> {
     let mut line_len = 0;
     let mut scanned = 0;
-    match advance_head_framing(data, &mut line_len, &mut scanned)? {
+    match advance_head_framing::<P>(data, &mut line_len, &mut scanned)? {
         Some(_) => Err(err.unwrap_or(HttpStatus::BadRequest)),
         None => Ok(HeadScan::Incomplete { line_len, scanned }),
     }
@@ -876,18 +1011,23 @@ fn classify_cold(data: &[u8], err: Option<HttpStatus>) -> Result<HeadScan, HttpS
 /// Parsed request head. Lives inside [`super::Conn`] and is reused for every request:
 /// no per-request initialization of the header table, no heap allocation.
 pub struct Head {
-    pub method: Method,
-    /// HTTP/1.`minor` (`0` or `1`)
-    pub minor: u8,
+    pub raw_method: ParsedMethod,
+    pub version: WireVersion,
+    pub target_form: TargetForm,
     pub target: Span,
     pub path: Span,
     pub query: Span,
-    /// Authority from an RFC 9112 §3.2.2 `absolute-form` target, if present.
+    /// Authority from an RFC 9112 §3.2.2 `absolute-form` or §3.2.3 `authority-form` target.
     pub authority: Option<Span>,
     pub keep_alive: bool,
     pub expect_100_continue: bool,
+    pub has_unsupported_expect: bool,
     pub body: Body,
+    /// Effective host (`authority` on `Absolute` targets, otherwise the `Host` header value).
     pub host: Option<Span>,
+    /// Value span of the first `Host` header present in the request, if any.
+    pub header_host: Option<Span>,
+    pub has_duplicate_host: bool,
     len: usize,
     hdrs: [MaybeUninit<(Span, Span)>; MAX_REQUEST_HEADERS],
 }
@@ -904,18 +1044,40 @@ impl Head {
     #[inline]
     pub const fn new() -> Head {
         Head {
-            method: Method::Get,
-            minor: 1,
+            raw_method: ParsedMethod::Standard(Method::Get),
+            version: WireVersion { major: 1, minor: 1 },
+            target_form: TargetForm::Origin,
             target: Span { start: 0, end: 0 },
             path: Span { start: 0, end: 0 },
             query: Span { start: 0, end: 0 },
             authority: None,
             keep_alive: true,
             expect_100_continue: false,
+            has_unsupported_expect: false,
             body: Body::None,
             host: None,
+            header_host: None,
+            has_duplicate_host: false,
             len: 0,
             hdrs: [const { MaybeUninit::uninit() }; MAX_REQUEST_HEADERS],
+        }
+    }
+
+    #[inline]
+    pub const fn method(&self) -> Option<Method> {
+        self.raw_method.as_standard()
+    }
+
+    #[inline]
+    pub const fn minor(&self) -> u8 {
+        self.version.minor
+    }
+
+    #[inline]
+    pub fn method_bytes<'a>(&self, raw: &'a [u8]) -> &'a [u8] {
+        match self.raw_method {
+            ParsedMethod::Standard(m) => m.as_bytes(),
+            ParsedMethod::Extension(span) => span.of(raw),
         }
     }
 
@@ -958,30 +1120,44 @@ impl Head {
     /// and `REQUEST_HEADER_SIZE` strictly on the header section.
     #[inline]
     pub(crate) fn parse_bounded(&mut self, data: &[u8]) -> Result<HeadScan, HttpStatus> {
+        self.parse_bounded_with::<PurePolicy>(data)
+    }
+
+    /// Single-pass bounded head parse applying compile-time policy `P`.
+    #[inline]
+    pub(crate) fn parse_bounded_with<P: HeadPolicy>(
+        &mut self,
+        data: &[u8],
+    ) -> Result<HeadScan, HttpStatus> {
         let mut sink = SpanSink::new(&mut self.hdrs);
         match unsafe { dispatch_parse(data, &mut sink) } {
             Ok(ParseStatus::Complete(parsed)) => {
-                self.finalize_parsed(data, parsed).map(HeadScan::Complete)
+                P::validate_request_line(data, parsed.method, parsed.target_form, parsed.version)?;
+                let head_len = self.finalize_parsed(data, parsed)?;
+                P::validate_head(data, self)?;
+                Ok(HeadScan::Complete(head_len))
             }
-            Ok(ParseStatus::Partial) => classify_cold(data, None),
-            Err(status) => classify_cold(data, Some(status)),
+            Ok(ParseStatus::Partial) => classify_cold::<P>(data, None),
+            Err(status) => classify_cold::<P>(data, Some(status)),
         }
     }
 
     /// Resumable head parse for connections whose head arrived across multiple reads.
     #[cold]
     #[inline(never)]
-    pub(crate) fn parse_fragmented(
+    pub(crate) fn parse_fragmented_with<P: HeadPolicy>(
         &mut self,
         data: &[u8],
         line_len: &mut usize,
         scanned: &mut usize,
     ) -> Result<Option<usize>, HttpStatus> {
-        let Some(head_len) = advance_head_framing(data, line_len, scanned)? else {
+        let Some(head_len) = advance_head_framing::<P>(data, line_len, scanned)? else {
             return Ok(None);
         };
-        self.parse(&data[..head_len])?;
-        Ok(Some(head_len))
+        match self.parse_bounded_with::<P>(&data[..head_len])? {
+            HeadScan::Complete(len) if len == head_len => Ok(Some(head_len)),
+            _ => Err(HttpStatus::BadRequest),
+        }
     }
 
     #[inline]
@@ -990,10 +1166,13 @@ impl Head {
         // `self.header_spans()` referencing spans from an earlier buffer.
         self.len = 0;
 
-        let minor = parsed.version;
-        // Only what framing and RFC 9112 semantics need is interpreted eagerly; switch on length first.
-        let mut host: Option<Span> = None;
+        let minor = parsed.version.minor;
+        let framing_http10 = parsed.version.major < 1 || (parsed.version.major == 1 && minor == 0);
+        // Only framing-critical and raw metadata headers are interpreted eagerly; switch on length first.
+        let mut header_host: Option<Span> = None;
+        let mut has_duplicate_host = false;
         let mut expect_100_continue = false;
+        let mut has_unsupported_expect = false;
         let mut content_length: Option<usize> = None;
         let mut saw_te = false;
         let mut chunked = false;
@@ -1010,15 +1189,20 @@ impl Head {
         for &(n_span, v_span) in spans {
             match n_span.len() {
                 4 if unsafe { n_span.of_unchecked(b) }.eq_ignore_ascii_case(b"host") => {
-                    let val = unsafe { v_span.of_unchecked(b) };
-                    if host.is_some() || !semantics::is_valid_host_bytes(val) {
-                        return Err(HttpStatus::BadRequest);
+                    if header_host.is_some() {
+                        has_duplicate_host = true;
+                    } else {
+                        header_host = Some(v_span);
                     }
-                    host = Some(v_span);
                 }
                 6 if unsafe { n_span.of_unchecked(b) }.eq_ignore_ascii_case(b"expect") => {
                     let val = unsafe { v_span.of_unchecked(b) };
-                    parse_expect(minor, val, &mut expect_100_continue)?;
+                    parse_expect(
+                        minor,
+                        val,
+                        &mut expect_100_continue,
+                        &mut has_unsupported_expect,
+                    );
                 }
                 10 if unsafe { n_span.of_unchecked(b) }.eq_ignore_ascii_case(b"connection") => {
                     let val = unsafe { v_span.of_unchecked(b) };
@@ -1042,37 +1226,51 @@ impl Head {
                     .eq_ignore_ascii_case(b"transfer-encoding") =>
                 {
                     let val = unsafe { v_span.of_unchecked(b) };
-                    if minor == 1 && !saw_te && val.eq_ignore_ascii_case(b"chunked") {
+                    if !framing_http10 && !saw_te && val.eq_ignore_ascii_case(b"chunked") {
                         chunked = true;
                         saw_te = true;
                     } else {
-                        parse_transfer_encoding_slow(minor, val, &mut saw_te, &mut chunked)?;
+                        parse_transfer_encoding_slow(
+                            framing_http10,
+                            val,
+                            &mut saw_te,
+                            &mut chunked,
+                        )?;
                     }
                 }
                 _ => {}
             }
         }
 
-        // ── request-smuggling guards and framing (RFC 9112 §6.3) ──
-        if saw_te && (!chunked || content_length.is_some() || minor == 0) {
-            return Err(HttpStatus::BadRequest);
-        }
-        if minor == 1 && host.is_none() {
+        // ── request-smuggling guards and unambiguous framing (RFC 9112 §6.3) ──
+        if saw_te && (!chunked || content_length.is_some() || framing_http10) {
             return Err(HttpStatus::BadRequest);
         }
 
-        // Commit all parsed head fields atomically only after every validation check succeeds.
+        // Commit all parsed head fields atomically after framing checks succeed.
         self.len = parsed.headers_len;
-        self.minor = minor;
-        self.method = parsed.method;
+        self.raw_method = parsed.method;
+        self.version = parsed.version;
+        self.target_form = parsed.target_form;
         self.target = parsed.target;
         self.path = parsed.path;
         self.query = parsed.query;
         self.authority = parsed.authority;
+        self.header_host = header_host;
+        self.has_duplicate_host = has_duplicate_host;
         // RFC 9112 §3.2.2: absolute-form target authority takes precedence over Host.
-        self.host = parsed.authority.or(host);
+        self.host = if parsed.target_form == TargetForm::Absolute {
+            parsed.authority.or(header_host)
+        } else {
+            header_host
+        };
         self.expect_100_continue = expect_100_continue;
-        self.keep_alive = if minor == 1 { !close } else { ka && !close };
+        self.has_unsupported_expect = has_unsupported_expect;
+        self.keep_alive = if parsed.version == (WireVersion { major: 1, minor: 1 }) {
+            !close
+        } else {
+            ka && !close
+        };
         self.body = if chunked {
             Body::Chunked
         } else if let Some(n) = content_length {
@@ -1121,19 +1319,18 @@ pub(crate) enum TestBackend {
 }
 
 #[inline(always)]
-pub(crate) fn validate_target(
+pub(crate) fn parse_target(
     b: &[u8],
     t0: usize,
     t1: usize,
-    method: Method,
-) -> Result<(Span, Span, Option<Span>), HttpStatus> {
+) -> Result<(TargetForm, Span, Span, Option<Span>), HttpStatus> {
     debug_assert!(t0 < t1 && t1 <= b.len());
     // SAFETY: Callers guarantee non-empty in-bounds target offsets `[t0..t1)` inside `b`.
     if unsafe { *b.get_unchecked(t0) } == b'/' {
         let (path, query) = validate_origin_target(b, t0, t1)?;
-        Ok((path, query, None))
+        Ok((TargetForm::Origin, path, query, None))
     } else {
-        validate_non_origin_target(b, t0, t1, method)
+        parse_non_origin_target(b, t0, t1)
     }
 }
 
@@ -1174,24 +1371,19 @@ fn validate_origin_target(b: &[u8], t0: usize, t1: usize) -> Result<(Span, Span)
     })
 }
 
-/// Validate non-origin RFC 9112 §3.2 `request-target` forms (`*`, `absolute-form`),
-/// returning `(path_span, query_span, authority_span)`.
+/// Syntactically parse non-origin RFC 9112 §3.2 `request-target` forms (`*`, `absolute-form`,
+/// `authority-form`), returning `(target_form, path_span, query_span, authority_span)`.
 #[cold]
 #[inline(never)]
-fn validate_non_origin_target(
+fn parse_non_origin_target(
     b: &[u8],
     t0: usize,
     t1: usize,
-    method: Method,
-) -> Result<(Span, Span, Option<Span>), HttpStatus> {
+) -> Result<(TargetForm, Span, Span, Option<Span>), HttpStatus> {
     let target = &b[t0..t1];
 
     if target == b"*" {
-        return if method == Method::Options {
-            Ok((span(t0, t1), Span::default(), None))
-        } else {
-            Err(HttpStatus::MethodNotAllowed)
-        };
+        return Ok((TargetForm::Asterisk, span(t0, t1), Span::default(), None));
     }
 
     let mut question_pos: Option<usize> = None;
@@ -1200,7 +1392,7 @@ fn validate_non_origin_target(
 
     while i < target.len() {
         let c = target[i];
-        if !semantics::is_valid_uri_byte(c) {
+        if !syntax::is_valid_uri_byte(c) {
             return Err(HttpStatus::BadRequest);
         }
         if c == b'%' {
@@ -1228,7 +1420,7 @@ fn validate_non_origin_target(
     }
 
     if let Some(colon) = scheme_sep {
-        if !semantics::is_valid_scheme(&target[..colon]) {
+        if !syntax::is_valid_scheme(&target[..colon]) {
             return Err(HttpStatus::BadRequest);
         }
 
@@ -1254,7 +1446,7 @@ fn validate_non_origin_target(
                 ),
             };
 
-        if !semantics::is_valid_host_bytes(authority) {
+        if !syntax::is_valid_host_bytes(authority) {
             return Err(HttpStatus::BadRequest);
         }
 
@@ -1262,7 +1454,21 @@ fn validate_non_origin_target(
             Some(q) => span(t0 + q + 1, t1),
             None => Span::default(),
         };
-        return Ok((path_span, query_span, Some(authority_span)));
+        return Ok((
+            TargetForm::Absolute,
+            path_span,
+            query_span,
+            Some(authority_span),
+        ));
+    }
+
+    if question_pos.is_none() && syntax::is_valid_authority_bytes(target) {
+        return Ok((
+            TargetForm::Authority,
+            span(t0, t1),
+            Span::default(),
+            Some(span(t0, t1)),
+        ));
     }
 
     Err(HttpStatus::BadRequest)
@@ -1270,14 +1476,18 @@ fn validate_non_origin_target(
 
 #[cold]
 #[inline(never)]
-fn parse_expect(minor: u8, val: &[u8], expect_100_continue: &mut bool) -> Result<(), HttpStatus> {
+fn parse_expect(
+    minor: u8,
+    val: &[u8],
+    expect_100_continue: &mut bool,
+    has_unsupported_expect: &mut bool,
+) {
     if val.eq_ignore_ascii_case(b"100-continue") {
         if minor == 1 {
             *expect_100_continue = true;
         }
-        Ok(())
     } else {
-        Err(HttpStatus::ExpectationFailed)
+        *has_unsupported_expect = true;
     }
 }
 
@@ -1297,12 +1507,12 @@ fn parse_connection_slow(val: &[u8], close: &mut bool, ka: &mut bool) {
 #[cold]
 #[inline(never)]
 fn parse_transfer_encoding_slow(
-    minor: u8,
+    framing_http10: bool,
     val: &[u8],
     saw_te: &mut bool,
     chunked: &mut bool,
 ) -> Result<(), HttpStatus> {
-    if minor == 0 || val.is_empty() {
+    if framing_http10 || val.is_empty() {
         return Err(HttpStatus::BadRequest);
     }
     for part in val.split(|&c| c == b',') {

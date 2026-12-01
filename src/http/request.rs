@@ -1,6 +1,6 @@
 use crate::http::parser::{Status as ParseStatus, h1};
 use crate::http::{Method, Status, Version};
-use crate::routing::route::Params;
+use crate::routing::Params;
 
 use super::headers::Headers;
 use std::borrow::Cow;
@@ -33,9 +33,13 @@ impl Request {
     }
 
     /// Capture one complete HTTP/1.x request from the leading bytes of `buf`
-    /// enforcing [`crate::constants::REQUEST_LINE_SIZE`],
-    /// [`crate::constants::REQUEST_HEADER_SIZE`], and
-    /// [`crate::constants::MAX_REQUEST_BODY_SIZE`].
+    /// using the pure HTTP/1.x parser and compile-time size limits
+    /// ([`crate::constants::REQUEST_LINE_SIZE`], [`crate::constants::REQUEST_HEADER_SIZE`],
+    /// and [`crate::constants::MAX_REQUEST_BODY_SIZE`]).
+    ///
+    /// Note: this performs pure parsing only; server-level protocol policies
+    /// (rejecting `CONNECT`, unsupported HTTP versions, missing/invalid `Host`, etc.)
+    /// are enforced separately by `http::server`.
     pub fn capture(buf: &[u8]) -> Result<ParseStatus<Self>, Status> {
         let mut head = h1::Head::new();
         match h1::parse_slice_into(buf, &mut head)? {
@@ -69,6 +73,8 @@ impl Request {
     /// `http::Request` enforces UTF-8 when materializing string headers (rejecting non-UTF-8 with
     /// `400 Bad Request`).
     fn from_h1_head_only(raw: &h1::Request<'_>) -> Result<Self, Status> {
+        let method = raw.method().ok_or(Status::NotImplemented)?;
+
         let path_str = raw.path_str();
         let path = if path_str == "/" {
             Cow::Borrowed("/")
@@ -103,15 +109,18 @@ impl Request {
             }
         }
         // RFC 9112 §3.2.2: authority from an `absolute-form` target takes precedence over `Host`.
-        if let Some(authority) = raw.authority_str() {
+        if raw.target_form() == h1::TargetForm::Absolute
+            && let Some(authority) = raw.authority_str()
+        {
             headers.set("Host", authority.to_owned());
         }
 
+        let ver = raw.version();
         Ok(Self {
-            method: raw.method(),
+            method,
             path,
             query,
-            version: Version::from_h1_minor(raw.minor()),
+            version: Version::from_major_minor(ver.major, ver.minor),
             headers,
             body: Vec::new(),
             params: Params::new(),

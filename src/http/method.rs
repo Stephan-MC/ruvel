@@ -1,7 +1,18 @@
+use std::fmt;
 use std::str::FromStr;
 
-use crate::http::Status;
-use crate::http::parser::semantics::is_valid_token;
+/// Error returned when parsing a [`Method`] from bytes or a string that does not
+/// match one of the 9 standard HTTP methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidMethod;
+
+impl fmt::Display for InvalidMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid or unsupported HTTP method")
+    }
+}
+
+impl std::error::Error for InvalidMethod {}
 
 /// Standard HTTP request method (`1` byte, `Copy`, zero heap allocation).
 ///
@@ -21,7 +32,7 @@ pub enum Method {
 }
 
 impl Method {
-    /// Number of supported HTTP methods.
+    /// Number of standard HTTP methods represented by [`Method`].
     pub const COUNT: usize = 9;
 
     /// All [`Method`] variants in discriminant order (`0..Method::COUNT`).
@@ -37,29 +48,23 @@ impl Method {
         Self::Connect,
     ];
 
-    /// Parse an HTTP [`Method`] from raw wire bytes (case-sensitive, RFC 9110 §9.1).
+    /// Parse a standard HTTP [`Method`] from raw ASCII wire bytes (case-sensitive, RFC 9110 §9.1).
     ///
-    /// - Returns `Ok(Method)` for the 8 supported uppercase HTTP methods (`GET`, `HEAD`, `POST`,
-    ///   `PUT`, `DELETE`, `PATCH`, `OPTIONS`, `TRACE`).
-    /// - Returns `Err(Status::MethodNotAllowed)` (`405`) for `CONNECT` (not supported by this server).
-    /// - Returns `Err(Status::BadRequest)` (`400`) if `bytes` is empty, contains non-token bytes,
-    ///   or is the reserved HTTP/2 connection preface pseudo-method `PRI` (RFC 9113 §3.4 / §11.6).
-    /// - Returns `Err(Status::NotImplemented)` (`501`) for any other valid RFC 9110 token (`1*tchar`).
+    /// Returns `Some(Method)` for all 9 standard RFC 9110 methods (`GET`, `HEAD`, `POST`, `PUT`,
+    /// `DELETE`, `PATCH`, `OPTIONS`, `TRACE`, `CONNECT`), and `None` for anything else.
     #[inline]
-    pub const fn from_bytes(bytes: &[u8]) -> Result<Self, Status> {
+    pub const fn from_bytes(bytes: &[u8]) -> Option<Self> {
         match bytes {
-            b"GET" => Ok(Self::Get),
-            b"HEAD" => Ok(Self::Head),
-            b"POST" => Ok(Self::Post),
-            b"PUT" => Ok(Self::Put),
-            b"DELETE" => Ok(Self::Delete),
-            b"PATCH" => Ok(Self::Patch),
-            b"OPTIONS" => Ok(Self::Options),
-            b"TRACE" => Ok(Self::Trace),
-            b"CONNECT" => Err(Status::MethodNotAllowed),
-            b"PRI" => Err(Status::BadRequest),
-            _ if is_valid_token(bytes) => Err(Status::NotImplemented),
-            _ => Err(Status::BadRequest),
+            b"GET" => Some(Self::Get),
+            b"HEAD" => Some(Self::Head),
+            b"POST" => Some(Self::Post),
+            b"PUT" => Some(Self::Put),
+            b"DELETE" => Some(Self::Delete),
+            b"PATCH" => Some(Self::Patch),
+            b"OPTIONS" => Some(Self::Options),
+            b"TRACE" => Some(Self::Trace),
+            b"CONNECT" => Some(Self::Connect),
+            _ => None,
         }
     }
 
@@ -86,37 +91,37 @@ impl Method {
     }
 }
 
-impl std::fmt::Display for Method {
+impl fmt::Display for Method {
     #[inline]
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
 impl FromStr for Method {
-    type Err = Status;
+    type Err = InvalidMethod;
 
     #[inline]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_bytes(s.as_bytes())
+        Self::from_bytes(s.as_bytes()).ok_or(InvalidMethod)
     }
 }
 
 impl TryFrom<&[u8]> for Method {
-    type Error = Status;
+    type Error = InvalidMethod;
 
     #[inline]
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        Self::from_bytes(bytes)
+        Self::from_bytes(bytes).ok_or(InvalidMethod)
     }
 }
 
 impl TryFrom<&str> for Method {
-    type Error = Status;
+    type Error = InvalidMethod;
 
     #[inline]
     fn try_from(s: &str) -> Result<Self, Self::Error> {
-        Self::from_bytes(s.as_bytes())
+        Self::from_bytes(s.as_bytes()).ok_or(InvalidMethod)
     }
 }
 
@@ -131,28 +136,28 @@ mod tests {
         for (idx, m) in Method::ALL.into_iter().enumerate() {
             assert_eq!(m as usize, idx);
             assert_eq!(m.to_string(), m.as_str());
-            if m == Method::Connect {
-                assert_eq!(
-                    Method::from_bytes(m.as_bytes()),
-                    Err(Status::MethodNotAllowed)
-                );
-                assert_eq!(m.as_str().parse::<Method>(), Err(Status::MethodNotAllowed));
-                assert_eq!(Method::try_from(m.as_str()), Err(Status::MethodNotAllowed));
-            } else {
-                assert_eq!(Method::from_bytes(m.as_bytes()), Ok(m));
-                assert_eq!(m.as_str().parse::<Method>(), Ok(m));
-                assert_eq!(Method::try_from(m.as_str()), Ok(m));
-            }
+            assert_eq!(Method::from_bytes(m.as_bytes()), Some(m));
+            assert_eq!(m.as_str().parse::<Method>(), Ok(m));
+            assert_eq!(Method::try_from(m.as_str()), Ok(m));
+            assert_eq!(Method::try_from(m.as_bytes()), Ok(m));
         }
     }
 
     #[test]
-    fn unknown_tokens_are_501_and_invalid_tokens_are_400() {
-        for tok in [&b"PURGE"[..], b"get", b"BREW", &[b'A'; 24]] {
-            assert_eq!(Method::from_bytes(tok), Err(Status::NotImplemented));
-        }
-        for bad in [&b""[..], b"G(T", b"GET ", b"G\x00T", b"GE\xFFT", b"PRI"] {
-            assert_eq!(Method::from_bytes(bad), Err(Status::BadRequest));
+    fn non_standard_and_invalid_methods_return_none() {
+        for tok in [
+            &b"PURGE"[..],
+            b"get",
+            b"BREW",
+            b"PRI",
+            b"",
+            b"G(T",
+            b"GET ",
+            b"G\x00T",
+            &[b'A'; 24],
+        ] {
+            assert_eq!(Method::from_bytes(tok), None);
+            assert_eq!(Method::try_from(tok), Err(InvalidMethod));
         }
     }
 }

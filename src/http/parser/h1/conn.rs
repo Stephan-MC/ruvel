@@ -16,7 +16,9 @@ use crate::http::parser::Error;
 use crate::http::{Method, Status as HttpStatus};
 
 use super::dechunk::{Dechunker, MAX_CHUNK_LINE, MAX_TRAILER};
-use super::head::{Body, Head, HeadScan};
+use super::head::{
+    Body, Head, HeadPolicy, HeadScan, ParsedMethod, PurePolicy, TargetForm, WireVersion,
+};
 
 const TIER_1: usize = 16 * 1024; // intermediate head buffer tier when the active head cap > 16 KiB
 const RETAIN_MAX: usize = 64 * 1024; // buffers bigger than this are shrunk when idle
@@ -98,18 +100,6 @@ impl Conn {
         self.buf.len()
     }
 
-    /// Returns the appropriate `Allow` header value for a parser-rejected `405 Method Not Allowed`:
-    /// `"OPTIONS"` for asterisk-form (`*`) targets, or the 8 supported server methods for `CONNECT`.
-    #[cold]
-    pub(crate) fn method_not_allowed_allow(&self) -> &'static str {
-        let data = &self.buf[self.pos..self.filled];
-        if data.starts_with(b"CONNECT ") && !data.starts_with(b"CONNECT * ") {
-            "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE"
-        } else {
-            "OPTIONS"
-        }
-    }
-
     /// Atomically returns and clears whether an interim `100 Continue` response should be emitted
     /// before reading the request body.
     #[inline]
@@ -126,12 +116,18 @@ impl Conn {
     /// - `Ok(Some(frame))` when a complete request is buffered and ready for [`Conn::request`].
     /// - `Ok(None)` when more bytes must be read from the peer via [`Conn::prepare_read`] and
     ///   [`Conn::fill`] / [`Conn::fill_async`].
-    /// - `Err(status)` immediately on malformed syntax, unsupported protocol/encoding, or limit violation.
+    /// - `Err(status)` immediately on malformed syntax, framing/smuggling violations, or limit violations.
     pub fn try_next_request(&mut self) -> Result<Option<Frame>, HttpStatus> {
+        self.try_next_request_with::<PurePolicy>()
+    }
+
+    pub(crate) fn try_next_request_with<P: HeadPolicy>(
+        &mut self,
+    ) -> Result<Option<Frame>, HttpStatus> {
         loop {
             match self.phase {
                 Phase::Head { .. } => {
-                    if self.try_head()? {
+                    if self.try_head_with::<P>()? {
                         continue;
                     }
                     return Ok(None);
@@ -321,9 +317,9 @@ impl Conn {
     /// Returns whether the phase changed.
     ///
     /// On the first read (`scanned == 0`), executes a single-pass SIMD/scalar parse directly
-    /// via [`Head::parse_bounded`]. Only if the head spans multiple reads does it resume
-    /// incremental two-stage framing via [`Head::parse_fragmented`].
-    fn try_head(&mut self) -> Result<bool, HttpStatus> {
+    /// via [`Head::parse_bounded_with`]. Only if the head spans multiple reads does it resume
+    /// incremental two-stage framing via [`Head::parse_fragmented_with`].
+    fn try_head_with<P: HeadPolicy>(&mut self) -> Result<bool, HttpStatus> {
         let data = &self.buf[self.pos..self.filled];
         if data.is_empty() {
             return Ok(false);
@@ -337,7 +333,7 @@ impl Conn {
         };
 
         let head_len = if scanned == 0 {
-            match self.head.parse_bounded(data)? {
+            match self.head.parse_bounded_with::<P>(data)? {
                 HeadScan::Complete(len) => len,
                 HeadScan::Incomplete { line_len, scanned } => {
                     self.phase = Phase::Head { line_len, scanned };
@@ -347,7 +343,7 @@ impl Conn {
         } else {
             match self
                 .head
-                .parse_fragmented(data, &mut line_len, &mut scanned)?
+                .parse_fragmented_with::<P>(data, &mut line_len, &mut scanned)?
             {
                 Some(len) => len,
                 None => {
@@ -479,8 +475,18 @@ impl<'a> Request<'a> {
     }
 
     #[inline]
-    pub fn method(&self) -> Method {
-        self.head.method
+    pub fn raw_method(&self) -> ParsedMethod {
+        self.head.raw_method
+    }
+
+    #[inline]
+    pub fn method(&self) -> Option<Method> {
+        self.head.method()
+    }
+
+    #[inline]
+    pub fn method_bytes(&self) -> &'a [u8] {
+        self.head.method_bytes(self.raw)
     }
 
     #[inline]
@@ -489,8 +495,18 @@ impl<'a> Request<'a> {
     }
 
     #[inline]
+    pub fn version(&self) -> WireVersion {
+        self.head.version
+    }
+
+    #[inline]
     pub fn minor(&self) -> u8 {
-        self.head.minor
+        self.head.minor()
+    }
+
+    #[inline]
+    pub fn target_form(&self) -> TargetForm {
+        self.head.target_form
     }
 
     #[inline]
