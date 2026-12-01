@@ -448,4 +448,83 @@ mod tests {
             assert!(String::from_utf8(rest).unwrap().ends_with("pong"));
         }
     }
+
+    #[tokio::test]
+    async fn options_asterisk_returns_204_over_wire_and_preserves_keep_alive() {
+        use crate::http::{BoxFuture, Middleware, Next};
+
+        struct CorsGlobalMiddleware;
+        impl Middleware for CorsGlobalMiddleware {
+            fn handle<'a>(&'a self, request: Request, next: Next) -> BoxFuture<'a, Response> {
+                Box::pin(async move {
+                    next.run(request)
+                        .await
+                        .header("Access-Control-Allow-Origin", "*")
+                })
+            }
+        }
+
+        let mut router = Router::new();
+        router.get("/ping", |_req| async { Response::ok().text("pong") });
+        let kernel = Arc::new(Kernel::new(Arc::new(router)));
+        kernel.set_global_middleware(vec![Arc::new(CorsGlobalMiddleware)]);
+
+        // 1. HTTP/1.1 `OPTIONS *` followed by `GET /ping` over the same persistent connection.
+        {
+            let (_writes, text) = run_pipelined_with_write_count(
+                Arc::clone(&kernel),
+                b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n\
+                  GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+
+            let (first_head, rest) = text
+                .split_once("\r\n\r\n")
+                .expect("expected first HTTP response head terminator");
+            assert!(first_head.starts_with("HTTP/1.1 204 No Content\r\n"));
+            assert!(
+                first_head.contains("Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE")
+            );
+            assert!(first_head.contains("Access-Control-Allow-Origin: *"));
+            assert!(first_head.contains("Date: "));
+            assert!(!first_head.contains("Content-Length:"));
+            assert!(!first_head.contains("Content-Type:"));
+
+            assert!(rest.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(rest.ends_with("\r\n\r\npong"));
+        }
+
+        // 2. HTTP/1.0 `OPTIONS *` without Host still returns `204 No Content` + `Allow` + `Date`.
+        {
+            let (mut client, server_io) = tokio::io::duplex(4096);
+            let task = tokio::spawn(serve_connection(
+                server_io,
+                kernel,
+                Duration::from_secs(KEEP_ALIVE_TIMEOUT_SECS as u64),
+            ));
+            client
+                .write_all(b"OPTIONS * HTTP/1.0\r\n\r\n")
+                .await
+                .unwrap();
+            let mut received = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut received))
+                .await
+                .unwrap()
+                .unwrap();
+            task.await.unwrap();
+
+            let text = String::from_utf8(received).unwrap();
+            let (head, body) = text
+                .split_once("\r\n\r\n")
+                .expect("expected HTTP/1.0 response head terminator");
+            assert!(head.starts_with("HTTP/1.1 204 No Content\r\n"));
+            assert!(head.contains("Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE"));
+            assert!(head.contains("Access-Control-Allow-Origin: *"));
+            assert!(head.contains("Connection: close"));
+            assert!(head.contains("Date: "));
+            assert!(!head.contains("Content-Length:"));
+            assert!(!head.contains("Content-Type:"));
+            assert!(body.is_empty());
+        }
+    }
 }

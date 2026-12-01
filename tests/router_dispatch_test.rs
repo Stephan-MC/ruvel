@@ -293,14 +293,16 @@ async fn test_root_and_trailing_slash_variants() {
             .code(),
         400
     );
+    let empty_opt = empty_router
+        .dispatch(Request::new(Method::Options, "*"))
+        .await;
+    assert_eq!(empty_opt.status.code(), 204);
     assert_eq!(
-        empty_router
-            .dispatch(Request::new(Method::Options, "*"))
-            .await
-            .status
-            .code(),
-        404
+        empty_opt.headers.get("Allow"),
+        Some("GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE")
     );
+    assert_eq!(empty_opt.headers.get("Content-Type"), None);
+    assert!(empty_opt.body.is_empty());
 }
 
 #[test]
@@ -346,6 +348,71 @@ async fn test_connect_dispatch_returns_405_and_asterisk_returns_400() {
 
     let on_asterisk = router.dispatch(Request::new(Method::Connect, "*")).await;
     assert_eq!(on_asterisk.status.code(), 400);
+}
+
+#[tokio::test]
+async fn test_options_asterisk_returns_204_through_global_middleware_and_ignores_catchall_param() {
+    struct CorsProbeMiddleware {
+        seen_paths: Arc<Mutex<Vec<(Method, String)>>>,
+        short_circuit_when_origin: bool,
+    }
+
+    impl Middleware for CorsProbeMiddleware {
+        fn handle<'a>(
+            &'a self,
+            request: Request,
+            next: Next,
+        ) -> Pin<Box<dyn Future<Output = Response> + Send + 'a>> {
+            Box::pin(async move {
+                self.seen_paths
+                    .lock()
+                    .unwrap()
+                    .push((request.method, request.path.to_string()));
+                if self.short_circuit_when_origin && request.header("Origin").is_some() {
+                    return Response::no_content()
+                        .header("Access-Control-Allow-Origin", "https://example.com");
+                }
+                next.run(request)
+                    .await
+                    .header("Access-Control-Allow-Origin", "*")
+            })
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut router = Router::new();
+    // Wildcard parameter routes must never hijack or 405 `OPTIONS *`.
+    router.get("/{slug}", |_req| async { "slug-get" });
+    router.any("/{other}", |_req| async { "catch-any" });
+    router.set_middlewares(vec![Arc::new(CorsProbeMiddleware {
+        seen_paths: Arc::clone(&seen),
+        short_circuit_when_origin: false,
+    })]);
+
+    let res = router.dispatch(Request::new(Method::Options, "*")).await;
+    assert_eq!(res.status.code(), 204);
+    assert_eq!(
+        res.headers.get("Allow"),
+        Some("GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE")
+    );
+    assert_eq!(res.headers.get("Access-Control-Allow-Origin"), Some("*"));
+    assert_eq!(res.headers.get("Content-Type"), None);
+    assert!(res.body.is_empty());
+    assert_eq!(*seen.lock().unwrap(), vec![(Method::Options, "*".into())]);
+
+    // Global middleware can also inspect/short-circuit `OPTIONS *` (e.g., strict CORS check).
+    router.set_middlewares(vec![Arc::new(CorsProbeMiddleware {
+        seen_paths: Arc::clone(&seen),
+        short_circuit_when_origin: true,
+    })]);
+    let mut cors_req = Request::new(Method::Options, "*");
+    cors_req.headers.insert("Origin", "https://example.com");
+    let cors_res = router.dispatch(cors_req).await;
+    assert_eq!(cors_res.status.code(), 204);
+    assert_eq!(
+        cors_res.headers.get("Access-Control-Allow-Origin"),
+        Some("https://example.com")
+    );
 }
 
 #[test]

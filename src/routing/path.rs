@@ -3,9 +3,6 @@ use crate::http::{HandlerFn, Request};
 use std::future::Future;
 use std::sync::Arc;
 
-/// Internal sentinel path key for asterisk-form `*` routes, keeping `*` distinct from `/*`.
-pub(crate) const ASTERISK_PATH_KEY: &str = "\0*";
-
 /// Wrap an async route handler returning any [`Responsable`] into a boxed [`HandlerFn`].
 pub(crate) fn wrap_handler<F, Fut, R>(handler: F) -> HandlerFn
 where
@@ -54,15 +51,11 @@ pub(crate) fn join_route_path(prefix: Option<&str>, path: &str, suffix: Option<&
 
 /// Normalize an incoming request path for lookup without collapsing multiple slashes.
 ///
-/// - `"*"` maps to [`ASTERISK_PATH_KEY`], keeping it distinct from `"/*"`.
 /// - `""` and `"/"` map to `""` (root).
 /// - At most one leading `/` and at most one trailing `/` are stripped; `"//"`, `"///"`,
 ///   `"//ping"`, and `"/ping//"` return `None` (404).
 #[inline]
 pub(crate) fn normalize_dispatch_path(raw: &str) -> Option<&str> {
-    if raw == "*" {
-        return Some(ASTERISK_PATH_KEY);
-    }
     if raw.is_empty() || raw == "/" {
         return Some("");
     }
