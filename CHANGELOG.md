@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.1](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.19.0...ruvel-v0.19.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **http:** reject chunked size u64 overflow with 400 Bad Request ([d81837e](https://github.com/Stephan-MC/ruvel/commit/d81837e76659dc3c557dc519afaa27c7a7655cb1))
+
 ## [0.19.0](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.18.3...ruvel-v0.19.0) (2026-12-01)
 
 
