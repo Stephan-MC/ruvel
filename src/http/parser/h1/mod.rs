@@ -1004,14 +1004,39 @@ Cookie: session=abcdef; theme=dark; padding=0123456789abcdef0123456789abcdef\r\n
 
     #[test]
     fn chunked_u64_max_overflow_and_limits_regressions() {
-        for hex in ["ffffffffffffffff", "fffffffffffffffe", "10000000000000000"] {
+        for hex in ["ffffffffffffffff", "fffffffffffffffe"] {
             let wire = format!(
                 "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{hex}\r\nhello"
             );
             assert_eq!(status(wire.as_bytes()), Some(413), "hex={hex}");
             assert_eq!(
                 parse_slice(wire.as_bytes()).err(),
-                Some(HttpStatus::PayloadTooLarge)
+                Some(HttpStatus::PayloadTooLarge),
+                "hex={hex}"
+            );
+        }
+
+        // Chunk sizes overflowing u64 (> u64::MAX, 17+ hex digits) -> 400 Bad Request
+        for overflow in [
+            "10000000000000000",
+            "10000000000000001",
+            "fffffffffffffffff",
+            "100000000000000000000",
+            "10000000000000000;ext=1",
+        ] {
+            let wire = format!(
+                "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{overflow}\r\nhello"
+            );
+            assert_eq!(status(wire.as_bytes()), Some(400), "overflow={overflow}");
+            assert_eq!(
+                run(wire.as_bytes(), 1).unwrap_err().status(),
+                Some(HttpStatus::BadRequest),
+                "1-byte drip overflow={overflow}"
+            );
+            assert_eq!(
+                parse_slice(wire.as_bytes()).err(),
+                Some(HttpStatus::BadRequest),
+                "slice overflow={overflow}"
             );
         }
 

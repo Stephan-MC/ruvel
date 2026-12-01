@@ -570,6 +570,21 @@ X-Trailer: ok\r\n\
     ] {
         assert_eq!(Request::capture(bad_ws).err(), Some(Status::BadRequest));
     }
+
+    // Chunk size overflowing u64 (> u64::MAX) returns 400 Bad Request; valid u64 exceeding
+    // MAX_REQUEST_BODY_SIZE returns 413 Payload Too Large.
+    for overflow in [
+        &b"POST /items HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\nhello\r\n0\r\n\r\n"[..],
+        &b"POST /items HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffff\r\nhello\r\n0\r\n\r\n"[..],
+    ] {
+        assert_eq!(Request::capture(overflow).err(), Some(Status::BadRequest));
+    }
+
+    let u64_max_chunk = b"POST /items HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nhello\r\n0\r\n\r\n";
+    assert_eq!(
+        Request::capture(u64_max_chunk).err(),
+        Some(Status::PayloadTooLarge)
+    );
 }
 
 #[test]
