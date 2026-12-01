@@ -8,7 +8,7 @@ use core::mem::MaybeUninit;
 
 use crate::constants::MAX_REQUEST_BODY_SIZE;
 use crate::http::Status as HttpStatus;
-use crate::http::parser::semantics;
+use crate::http::parser::syntax;
 
 use super::head::{ParseStatus, Span, TOKEN_MAP, parse_headers_only};
 
@@ -274,7 +274,7 @@ fn parse_trailer_section(trailer_slice: &[u8]) -> Result<ParseStatus<usize>, Htt
     match parse_headers_only(cap_slice, &mut storage)? {
         ParseStatus::Complete((trailers, consumed)) => {
             for &(n_span, _) in trailers {
-                if semantics::is_forbidden_trailer(n_span.of(cap_slice)) {
+                if syntax::is_forbidden_trailer(n_span.of(cap_slice)) {
                     return Err(HttpStatus::BadRequest);
                 }
             }

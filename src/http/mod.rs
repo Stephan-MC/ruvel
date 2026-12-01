@@ -1,5 +1,4 @@
-mod controllers;
-pub(crate) mod date;
+mod controller;
 mod headers;
 mod kernel;
 mod method;
@@ -7,14 +6,15 @@ pub mod middleware;
 pub mod parser;
 mod request;
 mod response;
+pub(crate) mod server;
 mod status;
 mod version;
 
 pub use crate::contracts::support::Responsable;
-pub use controllers::Controller;
+pub use controller::Controller;
 pub use headers::Headers;
 pub use kernel::Kernel;
-pub use method::Method;
+pub use method::{InvalidMethod, Method};
 pub use middleware::{BoxFuture, HandlerFn, Middleware, Next};
 pub use request::Request;
 pub use response::Response;

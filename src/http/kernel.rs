@@ -1,5 +1,5 @@
-use crate::configuration::Middleware as MiddlewareConfig;
 use crate::contracts;
+use crate::foundation::configuration::Middleware as MiddlewareConfig;
 use crate::http::middleware::{BoxFuture, Middleware};
 use crate::http::{Request, Response};
 use crate::routing::Router;

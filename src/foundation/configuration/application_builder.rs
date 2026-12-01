@@ -1,7 +1,9 @@
 use crate::{
-    configuration::{Middleware, Routing},
     console,
-    foundation::{Application, Scheduler},
+    foundation::{
+        Application, Scheduler,
+        configuration::{Middleware, Routing},
+    },
     http,
     routing::Router,
     support::ServiceProvider,
@@ -53,7 +55,7 @@ impl ApplicationBuilder {
         self
     }
 
-    /// Register routes on the router using the [`Routing`](crate::configuration::Routing) configuration builder.
+    /// Register routes on the router using the [`Routing`](crate::foundation::configuration::Routing) configuration builder.
     pub fn with_routing<F>(mut self, callback: F) -> Self
     where
         F: FnOnce(&mut Routing),

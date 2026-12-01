@@ -130,18 +130,14 @@ fn test_request_parse_rejects_invalid_framing_and_accepts_chunked_and_identity()
         Some(Status::NotImplemented)
     );
 
-    let bad_expect =
+    let custom_expect =
         b"POST /upload HTTP/1.1\r\nHost: localhost\r\nExpect: nope\r\nContent-Length: 0\r\n\r\n";
-    assert_eq!(
-        Request::capture(bad_expect).err(),
-        Some(Status::ExpectationFailed)
-    );
+    let (expect_req, _) = capture_complete(custom_expect);
+    assert_eq!(expect_req.header("Expect"), Some("nope"));
 
     let h2_preface = b"GET /ok HTTP/2.0\r\nHost: localhost\r\n\r\n";
-    assert_eq!(
-        Request::capture(h2_preface).err(),
-        Some(Status::HttpVersionNotSupported)
-    );
+    let (h2_req, _) = capture_complete(h2_preface);
+    assert_eq!(h2_req.version, ruvel::http::Version::Http2);
 
     let identity = b"GET /ok HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity\r\n\r\n";
     assert_eq!(Request::capture(identity).err(), Some(Status::BadRequest));
@@ -350,6 +346,12 @@ fn test_request_parse_head_options_trace_and_connect_methods() {
             "/debug",
             "TRACE",
         ),
+        (
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+            Method::Connect,
+            "example.com:443",
+            "CONNECT",
+        ),
     ];
 
     for (raw, expected_method, expected_path, expected_display) in cases {
@@ -357,7 +359,10 @@ fn test_request_parse_head_options_trace_and_connect_methods() {
         assert_eq!(consumed, raw.len());
         assert_eq!(req.method, expected_method);
         assert_eq!(req.method.to_string(), expected_display);
-        assert_eq!(Method::try_from(expected_display), Ok(expected_method));
+        assert_eq!(
+            Method::from_bytes(expected_display.as_bytes()),
+            Some(expected_method)
+        );
         assert_eq!(expected_display.parse::<Method>(), Ok(expected_method));
         assert_eq!(
             Method::try_from(expected_display.as_bytes()),
@@ -366,22 +371,20 @@ fn test_request_parse_head_options_trace_and_connect_methods() {
         assert_eq!(req.path, expected_path);
     }
 
-    // CONNECT is not supported by this server -> 405 Method Not Allowed
-    assert_eq!(
-        Request::capture(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
-            .err(),
-        Some(Status::MethodNotAllowed)
-    );
-    assert_eq!(Method::try_from("CONNECT"), Err(Status::MethodNotAllowed));
-
-    // Valid RFC 9110 tokens that are not supported methods -> 501
-    for unknown in ["PURGE", "get", "BREW", &"A".repeat(24)] {
-        assert_eq!(Method::try_from(unknown), Err(Status::NotImplemented));
-        assert_eq!(unknown.parse::<Method>(), Err(Status::NotImplemented));
-    }
-    // Malformed tokens -> 400
-    for malformed in ["", "G(T", "GET "] {
-        assert_eq!(Method::try_from(malformed), Err(Status::BadRequest));
+    // Non-standard and malformed tokens return None / InvalidMethod from Method::from_bytes
+    for unknown in [
+        "PURGE",
+        "get",
+        "BREW",
+        "PRI",
+        "",
+        "G(T",
+        "GET ",
+        &"A".repeat(24),
+    ] {
+        assert_eq!(Method::from_bytes(unknown.as_bytes()), None);
+        assert_eq!(Method::try_from(unknown), Err(ruvel::http::InvalidMethod));
+        assert_eq!(unknown.parse::<Method>(), Err(ruvel::http::InvalidMethod));
     }
 }
 
@@ -1171,32 +1174,26 @@ async fn test_tcp_listener_spec_compliance_and_error_responses() {
         send_expect_status(addr, unknown_method_req, "HTTP/1.1 501 Not Implemented\r\n").await;
     }
 
-    // Only OPTIONS may target `*`; any other method targeting `*` returns 405 and closes.
-    for method in [
-        "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "TRACE", "CONNECT",
-    ] {
+    // Only OPTIONS may target `*`; any other supported method targeting `*` returns 400 and closes.
+    for method in ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "TRACE"] {
         let raw = format!("{method} * HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        let text =
-            send_expect_status(addr, raw.as_bytes(), "HTTP/1.1 405 Method Not Allowed\r\n").await;
+        let text = send_expect_status(addr, raw.as_bytes(), "HTTP/1.1 400 Bad Request\r\n").await;
         assert!(text.contains("Connection: close\r\n"), "{text:?}");
-        assert!(text.contains("Allow: OPTIONS\r\n"), "{text:?}");
+        assert!(!text.contains("Allow:"), "{text:?}");
     }
 
-    // CONNECT authority-form returns 405 advertising the 8 supported server methods (not just OPTIONS).
-    let connect_405 = send_expect_status(
-        addr,
-        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
-        "HTTP/1.1 405 Method Not Allowed\r\n",
-    )
-    .await;
-    assert!(
-        connect_405.contains("Connection: close\r\n"),
-        "{connect_405:?}"
-    );
-    assert!(
-        connect_405.contains("Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE\r\n"),
-        "{connect_405:?}"
-    );
+    // CONNECT is unsupported on all targets and returns 405 advertising the 8 supported server methods.
+    for raw in [
+        &b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"[..],
+        &b"CONNECT * HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
+    ] {
+        let text = send_expect_status(addr, raw, "HTTP/1.1 405 Method Not Allowed\r\n").await;
+        assert!(text.contains("Connection: close\r\n"), "{text:?}");
+        assert!(
+            text.contains("Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE\r\n"),
+            "{text:?}"
+        );
+    }
 
     // Oversized request-line inputs return RFC-specific statuses (501 / 400 / 414), never 431.
     let mut huge_method = vec![b'A'; 100 * 1024];

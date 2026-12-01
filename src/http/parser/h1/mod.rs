@@ -22,8 +22,8 @@ use crate::http::Status as HttpStatus;
 use crate::http::parser::Status;
 
 pub use conn::{Conn, Frame, Request};
-use head::HeadScan;
-pub use head::{Body, Head, Span};
+pub use head::{Body, Head, ParsedMethod, Span, TargetForm, WireVersion};
+pub(crate) use head::{HeadPolicy, HeadScan};
 
 /// One complete HTTP/1.x request parsed from an immutable byte slice via [`parse_slice`].
 pub struct SliceRequest<'a> {
@@ -159,7 +159,7 @@ mod tests {
             {
                 let q = conn.request(f);
                 out.push(Got {
-                    method: format!("{:?}", q.method()),
+                    method: String::from_utf8_lossy(q.method_bytes()).into_owned(),
                     target: q.target().to_vec(),
                     path: q.path().to_vec(),
                     query: q.query().to_vec(),
@@ -209,7 +209,7 @@ mod tests {
     fn head_fields() {
         let mut h = Head::new();
         h.parse(b"PUT /x HTTP/1.1\r\nHost: a\r\nConnection: Keep-Alive, close\r\nContent-Length: 5\r\nX-A:  v \t\r\n\r\n").unwrap();
-        assert_eq!(h.method, Method::Put);
+        assert_eq!(h.method(), Some(Method::Put));
         assert_eq!(h.body, Body::Length(5));
         assert!(!h.keep_alive);
         assert_eq!(h.header_count(), 4);
@@ -217,7 +217,7 @@ mod tests {
         let mut h = Head::new();
         h.parse(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
             .unwrap();
-        assert!(h.keep_alive && h.minor == 0);
+        assert!(h.keep_alive && h.minor() == 0);
     }
 
     #[test]
@@ -315,15 +315,13 @@ mod tests {
             Some(HttpStatus::PayloadTooLarge)
         );
 
-        // smuggling / malformed
+        // smuggling / malformed wire syntax (non-policy checks only in pure parser)
         let cases: &[&[u8]] = &[
             b"GET / HTTP/1.1\nHost: x\n\n",                                              // bare LF
             b"GET / HTTP/1.1\r\nHost: x\r\nFoo: a\nb\r\n\r\n",                           // bare LF in value
             b"GET / HTTP/1.1\r\nHost: x\r\nFoo: a\rb\r\n\r\n",                           // bare CR in value
             b"GET / HTTP/1.1\r\nHost : x\r\n\r\n",                                       // SP before colon
             b"GET / HTTP/1.1\r\nHost: x\r\n folded\r\n\r\n",                             // obs-fold
-            b"GET / HTTP/1.1\r\n\r\n",                                                   // no Host
-            b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",                             // two Hosts
             b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
             b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1, 1\r\n\r\na",
             b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +1\r\n\r\na",
@@ -345,30 +343,75 @@ mod tests {
                 String::from_utf8_lossy(c)
             );
         }
-        assert_eq!(status(b"GET / HTTP/2.0\r\nHost: x\r\n\r\n"), Some(505));
-        assert_eq!(status(b"GET / HTTP/2\r\nHost: x\r\n\r\n"), Some(505));
         assert_eq!(
             status(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"),
             Some(501)
         );
+
+        // Missing/duplicate Host is recorded as raw metadata by pure parser rather than rejected.
+        let Status::Complete(no_host, _) = parse_slice(b"GET / HTTP/1.1\r\n\r\n").unwrap() else {
+            panic!("expected complete");
+        };
+        assert_eq!(no_host.head.header_host, None);
+        assert!(!no_host.head.has_duplicate_host);
+
+        let Status::Complete(dup_host, _) =
+            parse_slice(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").unwrap()
+        else {
+            panic!("expected complete");
+        };
+        assert!(dup_host.head.has_duplicate_host);
+        assert_eq!(
+            dup_host.head.header_host.map(|s| s.of(dup_host.raw_head)),
+            Some(&b"a"[..])
+        );
     }
 
     #[test]
-    fn rfc9112_target_forms_host_and_expect_compliance() {
-        // Valid target forms
+    fn pure_target_forms_versions_and_methods_parse_cleanly() {
+        // All 4 target forms parse purely without policy rejections.
         let Status::Complete(opt, _) =
             parse_slice(b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap()
         else {
             panic!("expected complete");
         };
-        assert_eq!(opt.as_request().method(), Method::Options);
+        assert_eq!(opt.as_request().method(), Some(Method::Options));
+        assert_eq!(opt.as_request().target_form(), TargetForm::Asterisk);
         assert_eq!(opt.as_request().path(), b"*");
         assert_eq!(opt.as_request().query(), b"");
 
-        // CONNECT is rejected by this server with 405 Method Not Allowed.
+        let Status::Complete(conn_req, _) =
+            parse_slice(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                .unwrap()
+        else {
+            panic!("expected complete");
+        };
+        assert_eq!(conn_req.as_request().method(), Some(Method::Connect));
+        assert_eq!(conn_req.as_request().target_form(), TargetForm::Authority);
         assert_eq!(
-            parse_slice(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n").err(),
-            Some(HttpStatus::MethodNotAllowed)
+            conn_req.as_request().authority_str(),
+            Some("example.com:443")
+        );
+
+        // Extension methods (`PURGE`, `get`, long tokens) parse syntactically.
+        for tok in ["PURGE", "get", &"X".repeat(24)] {
+            let raw = format!("{tok} / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let Status::Complete(ext, _) = parse_slice(raw.as_bytes()).unwrap() else {
+                panic!("expected complete for {tok}");
+            };
+            assert_eq!(ext.as_request().method(), None);
+            assert_eq!(ext.as_request().method_bytes(), tok.as_bytes());
+        }
+
+        // Syntactically valid HTTP versions parse cleanly into WireVersion.
+        let Status::Complete(h2, _) = parse_slice(b"PRI * HTTP/2.0\r\n\r\n").unwrap() else {
+            panic!("expected complete for HTTP/2.0");
+        };
+        assert_eq!(h2.as_request().method_bytes(), b"PRI");
+        assert_eq!(h2.as_request().target_form(), TargetForm::Asterisk);
+        assert_eq!(
+            h2.as_request().version(),
+            WireVersion { major: 2, minor: 0 }
         );
 
         let Status::Complete(abs, _) =
@@ -376,6 +419,7 @@ mod tests {
         else {
             panic!("expected complete");
         };
+        assert_eq!(abs.as_request().target_form(), TargetForm::Absolute);
         assert_eq!(abs.as_request().path(), b"/v1");
         assert_eq!(abs.as_request().query(), b"x=1%202");
         assert_eq!(abs.as_request().authority_str(), Some("example.com"));
@@ -398,21 +442,7 @@ mod tests {
             Some(&b"example.com"[..])
         );
 
-        // Valid IPv6 / IPvFuture Host headers
-        for ok_host in [
-            &b"GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n"[..],
-            &b"GET / HTTP/1.1\r\nHost: [2001:db8::1]\r\n\r\n"[..],
-            &b"GET / HTTP/1.1\r\nHost: [v1.fe80::a+en1]\r\n\r\n"[..],
-            &b"GET / HTTP/1.1\r\nHost: ex%20ample.com:80\r\n\r\n"[..],
-        ] {
-            assert!(
-                matches!(parse_slice(ok_host), Ok(Status::Complete(_, _))),
-                "{}",
-                String::from_utf8_lossy(ok_host)
-            );
-        }
-
-        // Invalid targets / host / IP-literals / host ports
+        // Syntactically invalid request-targets / versions still return 400 in pure parser.
         for bad in [
             &b"GET /bad#frag HTTP/1.1\r\nHost: a\r\n\r\n"[..],
             &b"GET /bad%ZZ HTTP/1.1\r\nHost: a\r\n\r\n"[..],
@@ -421,42 +451,23 @@ mod tests {
             &b"GET http://example.com:0/p HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
             &b"GET http://example.com:080/p HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
             &b"GET http://example.com:65536/p HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
-            &b"GET / HTTP/1.1\r\nHost: example.com:0\r\n\r\n"[..],
-            &b"GET / HTTP/1.1\r\nHost: bad^host\r\n\r\n"[..],
-            &b"GET / HTTP/1.1\r\nHost: bad|host\r\n\r\n"[..],
-            &b"GET / HTTP/1.1\r\nHost: bad%ZZ.com\r\n\r\n"[..],
-            &b"GET / HTTP/1.1\r\nHost: [zzzz]\r\n\r\n"[..],
-            &b"GET / HTTP/1.1\r\nHost: [::1:bad]\r\n\r\n"[..],
-            &b"GET / HTTP/1.1\r\nHost: [v.abc]\r\n\r\n"[..],
+            &b"CONNECT example.com:0 HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
             &b"GET / http/1.1\r\nHost: a\r\n\r\n"[..],
             &b"GET / GARBAGE\r\nHost: a\r\n\r\n"[..],
         ] {
             assert_eq!(status(bad), Some(400), "{}", String::from_utf8_lossy(bad));
         }
 
-        // Only OPTIONS may use asterisk-form (`*`); any other method returns 405
-        for method in [
-            "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "TRACE", "CONNECT",
-        ] {
-            let req = format!("{method} * HTTP/1.1\r\nHost: a\r\n\r\n");
-            assert_eq!(status(req.as_bytes()), Some(405), "{req}");
-            assert_eq!(
-                parse_slice(req.as_bytes()).err(),
-                Some(HttpStatus::MethodNotAllowed),
-                "{req}"
-            );
-        }
+        // Expect: 100-continue triggers only when headers arrive without body bytes on HTTP/1.1,
+        // while non-100-continue is recorded on Head without rejecting in the pure parser.
+        let Status::Complete(unsup_expect, _) = parse_slice(
+            b"POST /up HTTP/1.1\r\nHost: localhost\r\nExpect: bogus\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap() else {
+            panic!("expected complete");
+        };
+        assert!(unsup_expect.head.has_unsupported_expect);
 
-        // Expect: 100-continue and 417 Expectation Failed
-        for bad_expect in [
-            &b"POST /up HTTP/1.1\r\nHost: localhost\r\nExpect: bogus\r\nContent-Length: 5\r\n\r\n"
-                [..],
-            &b"POST /up HTTP/1.1\r\nHost: localhost\r\nExpect:\r\nContent-Length: 5\r\n\r\n"[..],
-        ] {
-            assert_eq!(status(bad_expect), Some(417));
-        }
-
-        // Expect: 100-continue triggers only when headers arrive without body bytes on HTTP/1.1
         let head_only = b"POST /up HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n";
         let mut conn = Conn::new();
         let mut rdr = io::Cursor::new(head_only);
@@ -738,32 +749,16 @@ mod tests {
         );
         assert_eq!(status(&hdr_plus_one), Some(431));
 
-        // 7. Request-line validation always runs before header size / header syntax checks.
+        // 7. Request-line syntactic validation always runs before header size / header syntax checks.
         let big_hdrs = format!("Host: a\r\nX-Big: {}\r\n\r\n", "x".repeat(20 * 1024));
         for (req, expected) in [
-            (
-                format!("PURGE / HTTP/1.1\r\n{big_hdrs}"),
-                HttpStatus::NotImplemented,
-            ),
-            (
-                format!("GET * HTTP/1.1\r\n{big_hdrs}"),
-                HttpStatus::MethodNotAllowed,
-            ),
-            (
-                "GET * HTTP/1.1\r\nHost: a\n\r\n\r\n".to_string(),
-                HttpStatus::MethodNotAllowed,
-            ),
             (
                 format!("GET /bad#frag HTTP/1.1\r\n{big_hdrs}"),
                 HttpStatus::BadRequest,
             ),
             (
-                format!("GET / HTTP/2.0\r\n{big_hdrs}"),
-                HttpStatus::HttpVersionNotSupported,
-            ),
-            (
-                "GET / HTTP/2.0\r\nHost: a\n\r\n\r\n".to_string(),
-                HttpStatus::HttpVersionNotSupported,
+                "GET / GARBAGE\r\nHost: a\n\r\n\r\n".to_string(),
+                HttpStatus::BadRequest,
             ),
         ] {
             let bytes = req.as_bytes();
@@ -837,13 +832,13 @@ mod tests {
         match h.parse_with_backend_for_test(buf, backend) {
             Ok(Some(len)) => {
                 let mut summary = format!(
-                    "{:?}:{}:{}:{}:{}:{}:{:?}:{:?}",
-                    h.method,
-                    h.minor,
+                    "{:?}:{:?}:{:?}:{}:{}:{}:{:?}:{:?}",
+                    h.raw_method,
+                    h.version,
+                    h.target_form,
                     h.keep_alive,
                     h.expect_100_continue,
                     len,
-                    h.header_count(),
                     h.body,
                     h.host
                 )
@@ -1084,24 +1079,22 @@ Cookie: session=abcdef; theme=dark; padding=0123456789abcdef0123456789abcdef\r\n
             );
         }
 
-        // 4. Request-line-first validation: incomplete request line is Incomplete, while a complete
-        //    unsupported-version request line rejects immediately with 505 even before headers end.
+        // 4. Request-line syntactic boundaries: incomplete request line is Incomplete, while complete
+        //    HTTP/2.0 parses purely as WireVersion(2, 0).
         assert!(matches!(
             parse_slice(b"GET / HTTP/2.0\r"),
             Ok(Status::Incomplete)
         ));
         assert_eq!(
-            parse_slice(b"GET / HTTP/2.0\r\nHost: a\r\n").err(),
-            Some(HttpStatus::HttpVersionNotSupported)
-        );
-        assert_eq!(
-            parse_slice(b"GET / HTTP/2.0\r\nHost: a\r\n\r\n").err(),
-            Some(HttpStatus::HttpVersionNotSupported)
-        );
-        assert_eq!(
             parse_slice(b"GET / HTTP/2.0\r\nHost: a\n\r\n\r\n").err(),
-            Some(HttpStatus::HttpVersionNotSupported)
+            Some(HttpStatus::BadRequest)
         );
+        let Status::Complete(h2_req, _) =
+            parse_slice(b"GET / HTTP/2.0\r\nHost: a\r\n\r\n").unwrap()
+        else {
+            panic!("expected pure HTTP/2.0 head to parse");
+        };
+        assert_eq!(h2_req.head.version, WireVersion { major: 2, minor: 0 });
 
         // 5. Incomplete MAX_REQUEST_HEADERS + 1 vs complete MAX_REQUEST_HEADERS + 1 (< REQUEST_HEADER_SIZE).
         let mut many_incomplete = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec();
@@ -1130,7 +1123,7 @@ Cookie: session=abcdef; theme=dark; padding=0123456789abcdef0123456789abcdef\r\n
         };
         assert_eq!(b1.as_ref(), b"first");
         assert_eq!(h1_len + 5, c1);
-        assert_eq!(head.method, Method::Post);
+        assert_eq!(head.method(), Some(Method::Post));
 
         let Status::Complete((h2_len, b2), c2) =
             parse_slice_into(&pipelined[c1..], &mut head).unwrap()
@@ -1140,19 +1133,18 @@ Cookie: session=abcdef; theme=dark; padding=0123456789abcdef0123456789abcdef\r\n
         assert!(b2.is_empty());
         assert_eq!(h2_len, GET.len());
         assert_eq!(c2, GET.len());
-        assert_eq!(head.method, Method::Get);
+        assert_eq!(head.method(), Some(Method::Get));
     }
 
     #[test]
-    fn unknown_methods_are_501_and_malformed_methods_are_400() {
+    fn extension_methods_parse_cleanly_and_malformed_methods_are_400() {
         for tok in ["PURGE".to_string(), "get".to_string(), "X".repeat(24)] {
             let req = format!("{tok} / HTTP/1.1\r\nHost: localhost\r\n\r\n");
-            assert_eq!(
-                parse_slice(req.as_bytes()).err(),
-                Some(HttpStatus::NotImplemented),
-                "{tok}"
-            );
-            assert_eq!(status(req.as_bytes()), Some(501), "{tok}");
+            let Status::Complete(parsed, _) = parse_slice(req.as_bytes()).unwrap() else {
+                panic!("expected pure parser to accept valid token method {tok}");
+            };
+            assert_eq!(parsed.as_request().method(), None);
+            assert_eq!(parsed.as_request().method_bytes(), tok.as_bytes());
         }
 
         let bad_long = format!("{}X( / HTTP/1.1\r\nHost: localhost\r\n\r\n", "X".repeat(23));
@@ -1160,19 +1152,6 @@ Cookie: session=abcdef; theme=dark; padding=0123456789abcdef0123456789abcdef\r\n
             parse_slice(bad_long.as_bytes()).err(),
             Some(HttpStatus::BadRequest)
         );
-
-        // RFC 9113 §3.4 HTTP/2 connection preface (`PRI * HTTP/2.0`) -> 400 Bad Request
-        for h2_preface in [
-            &b"PRI * HTTP/2.0\r\n"[..],
-            &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
-        ] {
-            assert_eq!(parse_slice(h2_preface).err(), Some(HttpStatus::BadRequest));
-            assert_eq!(
-                run(h2_preface, usize::MAX).err().and_then(|e| e.status()),
-                Some(HttpStatus::BadRequest)
-            );
-            assert_eq!(status(h2_preface), Some(400));
-        }
     }
 
     #[test]

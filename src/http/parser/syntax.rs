@@ -1,4 +1,4 @@
-//! RFC 9110 / RFC 9112 byte lookup tables and semantic validators.
+//! RFC 9110 / RFC 9112 byte lookup tables and syntactic validators.
 
 /// RFC 9110 §5.6.2 `tchar` lookup table (1 = valid tchar, 0 = invalid).
 pub(crate) const TOKEN_MAP: [u8; 256] = const {
@@ -129,6 +129,22 @@ pub(crate) fn is_valid_host_bytes(bytes: &[u8]) -> bool {
         return i > 0 && parse_valid_port(&bytes[i + 1..]).is_some();
     }
     validate_host_slow(bytes, i)
+}
+
+/// Validate an RFC 9112 §3.2.3 `authority-form` target (`uri-host ":" port`).
+#[inline]
+pub(crate) fn is_valid_authority_bytes(bytes: &[u8]) -> bool {
+    if !is_valid_host_bytes(bytes) {
+        return false;
+    }
+    if bytes.starts_with(b"[") {
+        let Some(close) = bytes.iter().position(|&b| b == b']') else {
+            return false;
+        };
+        bytes.get(close + 1) == Some(&b':')
+    } else {
+        bytes.contains(&b':')
+    }
 }
 
 #[cold]

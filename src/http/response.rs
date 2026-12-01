@@ -280,7 +280,7 @@ impl Response {
         {
             return None;
         }
-        if !super::date::with_current_date_header(|line| sink.write_bytes(line))
+        if !super::server::date::with_current_date_header(|line| sink.write_bytes(line))
             || !sink.write_bytes(b"\r\n")
         {
             return None;
@@ -333,7 +333,7 @@ impl Response {
         let mut emitted_manual_cl = false;
         let mut has_manual_date = false;
         for (k, v) in self.headers.iter() {
-            if !crate::http::parser::semantics::is_valid_token(k.as_bytes())
+            if !crate::http::parser::syntax::is_valid_token(k.as_bytes())
                 || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
             {
                 continue;
@@ -361,7 +361,7 @@ impl Response {
 
         if !is_informational
             && !has_manual_date
-            && !super::date::with_current_date_header(|line| sink.write_bytes(line))
+            && !super::server::date::with_current_date_header(|line| sink.write_bytes(line))
         {
             return false;
         }

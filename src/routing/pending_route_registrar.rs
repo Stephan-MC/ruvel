@@ -1,8 +1,7 @@
 use super::into_middleware::{IntoMiddleware, MiddlewareOp};
+use super::path::{join_route_path, validate_and_normalize_domain, wrap_handler};
 use super::pending_resource_registrar::PendingResourceRegistration;
-use super::route::{
-    HandlerFn, Route, join_route_path, validate_and_normalize_domain, wrap_handler,
-};
+use super::route::{HandlerFn, Route};
 use super::route_registrar::{ANY_METHODS, RouteRegistrar};
 use super::router::Router;
 use crate::contracts::support::Responsable;

@@ -9,14 +9,22 @@ pub enum Version {
 }
 
 impl Version {
+    /// Convert an HTTP `(major, minor)` wire version pair into [`Version`].
+    #[inline]
+    pub const fn from_major_minor(major: u8, minor: u8) -> Self {
+        match (major, minor) {
+            (1, 0) => Self::Http1_0,
+            (1, 1) => Self::Http1_1,
+            (2, 0) => Self::Http2,
+            (3, 0) => Self::Http3,
+            _ => Self::Unknown,
+        }
+    }
+
     /// Convert an HTTP/1.`minor` version number into [`Version`].
     #[inline]
     pub const fn from_h1_minor(minor: u8) -> Self {
-        match minor {
-            0 => Self::Http1_0,
-            1 => Self::Http1_1,
-            _ => Self::Unknown,
-        }
+        Self::from_major_minor(1, minor)
     }
 }
 

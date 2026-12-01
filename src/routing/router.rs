@@ -9,14 +9,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use super::into_middleware::{IntoMiddleware, MiddlewareItem, MiddlewareOp};
+use super::params::ParamBuf;
+use super::path::{ASTERISK_PATH_KEY, normalize_dispatch_path, parse_param_name};
 use super::pending_resource_registrar::PendingResourceRegistration;
 use super::pending_route_registrar::PendingRouteRegistrar;
 pub use super::route::HandlerFn;
-use super::route::{
-    ASTERISK_PATH_KEY, FxHashMap, MethodSlots, ParamBuf, Route, Segment, format_allow_header,
-    normalize_dispatch_path, parse_param_name,
-};
+use super::route::Route;
 use super::route_registrar::RouteRegistrar;
+use super::tree::{FxHashMap, MethodSlots, Segment, format_allow_header};
 
 type MiddlewareList = Vec<Arc<dyn Middleware>>;
 type MiddlewareGroupMap = HashMap<String, MiddlewareList>;
@@ -31,7 +31,15 @@ struct RouteTable {
 
 impl RouteTable {
     fn insert_arc(&mut self, methods: &[Method], path: &str, route: Arc<Route>) {
+        assert!(
+            !methods.contains(&Method::Connect),
+            "CONNECT method is not supported"
+        );
         if path == "*" {
+            assert!(
+                methods.iter().all(|&m| m == Method::Options),
+                "Asterisk-form route `*` is only supported for the OPTIONS method"
+            );
             let slots = self
                 .static_routes
                 .entry(Box::from(ASTERISK_PATH_KEY))
@@ -493,7 +501,68 @@ impl Router {
         (***guard)(req)
     }
 
+    #[inline]
+    fn dispatch_400(&self, req: Request) -> BoxFuture<'static, Response> {
+        if !self.has_global_middlewares.load(Ordering::Acquire) {
+            return Box::pin(async {
+                Response::with_body(
+                    Status::BadRequest,
+                    "text/plain; charset=utf-8",
+                    b"400 Bad Request".to_vec(),
+                )
+            });
+        }
+        let handler: HandlerFn = Arc::new(|_req| {
+            Box::pin(async {
+                Response::with_body(
+                    Status::BadRequest,
+                    "text/plain; charset=utf-8",
+                    b"400 Bad Request".to_vec(),
+                )
+            })
+        });
+        let global = self.middlewares.load();
+        let chain = Pipeline::new()
+            .append(global.iter().cloned())
+            .compose(handler);
+        chain(req)
+    }
+
+    #[inline]
+    fn dispatch_405(&self, req: Request, allow_header: String) -> BoxFuture<'static, Response> {
+        if !self.has_global_middlewares.load(Ordering::Acquire) {
+            return Box::pin(async move {
+                Response::with_body(
+                    Status::MethodNotAllowed,
+                    "text/plain; charset=utf-8",
+                    b"405 Method Not Allowed".to_vec(),
+                )
+                .header("Allow", allow_header)
+            });
+        }
+        let handler: HandlerFn = Arc::new(move |_req| {
+            let allow_header = allow_header.clone();
+            Box::pin(async move {
+                Response::with_body(
+                    Status::MethodNotAllowed,
+                    "text/plain; charset=utf-8",
+                    b"405 Method Not Allowed".to_vec(),
+                )
+                .header("Allow", allow_header)
+            })
+        });
+        let global = self.middlewares.load();
+        let chain = Pipeline::new()
+            .append(global.iter().cloned())
+            .compose(handler);
+        chain(req)
+    }
+
     pub fn dispatch(&self, mut req: Request) -> BoxFuture<'static, Response> {
+        if req.path == "*" && req.method != Method::Options {
+            return self.dispatch_400(req);
+        }
+
         let Some(normalized) = normalize_dispatch_path(&req.path) else {
             return self.dispatch_404(req);
         };
@@ -534,38 +603,19 @@ impl Router {
         }
 
         // 3. Method missed, but path exists for other methods: 405 Method Not Allowed + Allow.
-        //    (Unrecognized methods never reach the router: the parser rejects them with 501.)
         if allowed_mask != 0 {
-            let allow_header = format_allow_header(allowed_mask);
-            if !self.has_global_middlewares.load(Ordering::Acquire) {
-                return Box::pin(async move {
-                    Response::with_body(
-                        Status::MethodNotAllowed,
-                        "text/plain; charset=utf-8",
-                        b"405 Method Not Allowed".to_vec(),
-                    )
-                    .header("Allow", allow_header)
-                });
-            }
-            let handler: HandlerFn = Arc::new(move |_req| {
-                let allow_header = allow_header.clone();
-                Box::pin(async move {
-                    Response::with_body(
-                        Status::MethodNotAllowed,
-                        "text/plain; charset=utf-8",
-                        b"405 Method Not Allowed".to_vec(),
-                    )
-                    .header("Allow", allow_header)
-                })
-            });
-            let global = self.middlewares.load();
-            let chain = Pipeline::new()
-                .append(global.iter().cloned())
-                .compose(handler);
-            return chain(req);
+            return self.dispatch_405(req, format_allow_header(allowed_mask));
         }
 
-        // 4. 404 fallback
+        // 4. CONNECT is intentionally unsupported across all non-`*` paths: return 405 consistently.
+        if req.method == Method::Connect {
+            return self.dispatch_405(
+                req,
+                "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE".to_string(),
+            );
+        }
+
+        // 5. 404 fallback
         self.dispatch_404(req)
     }
 }
