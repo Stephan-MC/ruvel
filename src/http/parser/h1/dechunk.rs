@@ -339,14 +339,10 @@ fn finish_chunk_size_line(
     let max_end = buf.len().min(MAX_CHUNK_LINE);
     let mut b = buf[i];
 
-    // A 17th hex digit exceeds 64 bits only when the top nibble of `size` is non-zero (413);
-    // otherwise it is excessive leading-zero padding (400).
+    // A 17th hex digit exceeds 64 bits (u64 overflow) or represents excessive leading-zero
+    // padding; reject both as malformed chunk framing (400 Bad Request).
     if i == 16 && HEX_LUT[b as usize] < 16 {
-        return Err(if (size >> 60) != 0 {
-            HttpStatus::PayloadTooLarge
-        } else {
-            HttpStatus::BadRequest
-        });
+        return Err(HttpStatus::BadRequest);
     }
 
     // Optional BWS is permitted by RFC 9112 §7.1.1 only before `;`, never directly before `\r\n`.
