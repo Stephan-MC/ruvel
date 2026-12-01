@@ -18,6 +18,7 @@ Ruvel is an asynchronous web framework for Rust (Edition 2024), shaped after Lar
 `Router` implements the `RouteRegistrar` trait and uses a custom segment-based tree (`Segment`) with an O(1) static fast-path, supporting parameter constraints (`r#where`, `where_number`, `where_alpha`), domain-scoped route tables, pre-composed middleware chains, single-pass `405 Method Not Allowed` (`Allow` header) resolution, and backtracking.
 
 - Verbs & methods on `RouteRegistrar`: `get`, `post`, `put`, `delete`, `patch`, `head`, `options`, `trace`, `any`, `r#match`, `resource`, and `api_resource`, plus fluent route/group attributes (`domain`, `prefix`, `name`, `middleware`, `without_middleware`), returning `PendingRouteRegistrar` (with `r#where`, `where_number`, `where_alpha`, and `.group(...)`) or `PendingResourceRegistration`.
+- Asterisk-form `*` routes are supported exclusively for `OPTIONS`: registering `*` with any other method panics at startup, and non-`OPTIONS` requests targeting `*` return `400 Bad Request`.
 - `CONNECT` is intentionally unsupported and rejected at the HTTP layer with `405 Method Not Allowed`.
 - Domain routing (`.domain("api.example.com")`) validates normal DNS domain/subdomain syntax at registration time, normalizes to ASCII lowercase, partitions routes per domain, and matches incoming `Host` headers (ignoring optional `:port` and case) during dispatch.
 - Path parameters use `{name}` segments (validated fail-fast at registration). A match fills `Request::params`, and `Request::param("id")` reads one value.
@@ -184,7 +185,7 @@ Register resources fluently via `router.resource("articles", ArticleController)`
 ### Also in place
 
 - **Application lifecycle.** `Application::configure(base_path)` returns an `ApplicationBuilder` with default HTTP & Console kernels pre-registered (`with_kernels`). `with_provider`, `with_providers`, `with_routing`, `with_middleware`, `tcp_no_delay`, and `keep_alive_timeout` shape it. `create()` returns the `Application`. `handle_requests()` (binding `HOST`/`PORT`, default `0.0.0.0:7883`) or `serve(listener)` boots every provider, then accepts TCP connections.
-- **HTTP/1.1 server.** Requests are parsed by a zero-dependency runtime-dispatched SIMD/SWAR (`AVX-512BW+VL` / `AVX2` / `SSE2` / scalar) HTTP/1.x parser (`http::parser::h1::Conn`) with zero-copy `(u32, u32)` span heads, tiered header buffer growth, geometric body growth, automatic idle shrinking, and a hardened `HEX_LUT` + SWAR in-place chunked transfer decoder. Connections support HTTP/1.1 keep-alive with a lazy zero-hot-path-overhead idle timeout (clean close when idle between requests, `408 Request Timeout` when stalled mid-request), HTTP/1.0 `Connection: keep-alive` echo, `Connection: close`, `Expect: 100-continue`, hybrid flush-on-`Pending` pipelined response batching, zero-copy vectored writes (`write_vectored`) for large responses, and arbitrary TCP fragmentation. Parser and buffer limits are configured at compile time in `constants` (`RV_REQUEST_BUFFER_SIZE` default 4 KiB, `RV_REQUEST_LINE_SIZE` default 8 KiB for the request line → `414` / `501` / `400`, `RV_REQUEST_HEADER_SIZE` default 8 KiB strictly for headers excluding the request line → `431`, `RV_REQUEST_BODY_SIZE` default 4 KiB initial eager body buffer hint, `RV_MAX_REQUEST_BODY_SIZE` default 2 MiB → `413`, `RV_RESPONSE_BUFFER_SIZE` default 4 KiB, `RV_KEEP_ALIVE_TIMEOUT_SECS` default 5s / `0` disables, `RV_MAX_ROUTE_PARAMS` default 4, and `RV_MAX_REQUEST_HEADERS` default 64). Pure parsing APIs (`Request::capture`, `Request::from_h1`, `h1::Head::parse`, `h1::parse_slice`, `h1::Conn::try_next_request`) validate the request line before headers and return `Err(http::Status)` directly (`400` including the reserved HTTP/2 connection preface `PRI * HTTP/2.0` and deprecated `Transfer-Encoding: identity`, `405` for `CONNECT` and non-`OPTIONS` `*` targets, `413`, `414`, `417`, `431`, `501` for unrecognized HTTP methods, or `505`), which the server serializes with `Connection: close`.
+- **HTTP/1.1 parser & server policy separation.** Requests are parsed by a zero-dependency runtime-dispatched SIMD/SWAR (`AVX-512BW+VL` / `AVX2` / `SSE2` / scalar) HTTP/1.x parser (`http::parser::h1::Conn`) with zero-copy `(u32, u32)` span heads, tiered header buffer growth, geometric body growth, automatic idle shrinking, and a hardened `HEX_LUT` + SWAR in-place chunked transfer decoder. Connections support HTTP/1.1 keep-alive with a lazy zero-hot-path-overhead idle timeout (clean close when idle between requests, `408 Request Timeout` when stalled mid-request), HTTP/1.0 `Connection: keep-alive` echo, `Connection: close`, `Expect: 100-continue`, hybrid flush-on-`Pending` pipelined response batching, zero-copy vectored writes (`write_vectored`) for large responses, and arbitrary TCP fragmentation. Parser and buffer limits are configured at compile time in `constants` (`RV_REQUEST_BUFFER_SIZE` default 4 KiB, `RV_REQUEST_LINE_SIZE` default 8 KiB for the request line → `414` / `501` / `400`, `RV_REQUEST_HEADER_SIZE` default 8 KiB strictly for headers excluding the request line → `431`, `RV_REQUEST_BODY_SIZE` default 4 KiB initial eager body buffer hint, `RV_MAX_REQUEST_BODY_SIZE` default 2 MiB → `413`, `RV_RESPONSE_BUFFER_SIZE` default 4 KiB, `RV_KEEP_ALIVE_TIMEOUT_SECS` default 5s / `0` disables, `RV_MAX_ROUTE_PARAMS` default 4, and `RV_MAX_REQUEST_HEADERS` default 64). `Method::from_bytes` returns `Option<Method>` across all 9 standard methods, and pure parsing APIs (`Request::capture`, `h1::Head::parse`, `h1::parse_slice`, `h1::Conn::try_next_request`) perform wire syntax & framing checks only; the server policy layer (`http::server::validate`) enforces request-line-first server policy (`400` including `PRI * HTTP/2.0`, non-`OPTIONS` `*` targets, `authority-form` for non-`CONNECT`, missing/invalid/duplicate `Host`, and deprecated `Transfer-Encoding: identity`; `405` for `CONNECT`; `417` for unsupported `Expect`; `501` for unknown methods; `505` for unsupported HTTP versions) and closes the connection on error.
 - **`Responsable`.** Route handlers can return `&'static str`, `String`, `Cow<str>`, `Box<str>`, `Vec<u8>`, `&'static [u8]`, `Response`, `()`, `(Status, T)`, or `(u16, T)` (falling back to `500` for unmapped codes). Strings become `200 OK` with `Content-Type: text/html; charset=utf-8`.
 - **Responses.** `Response::ok`, `created`, `no_content`, `bad_request`, `not_found`, and `not_implemented`, plus `.text()`, `.json()`, `.html()`, and `.header()`. Numeric constants such as `Response::HTTP_OK` are available. `Status` covers standard RFC codes, with `code()` and `message()`. Non-`1xx` responses (including early parser errors) automatically emit an RFC 9110 IMF-fixdate `Date` header backed by a lock-free monotonic cached clock unless a `Date` header is already set. `1xx`/`204`/`205`/`304` omit default `Content-Type` and obey RFC framing rules, user `Transfer-Encoding` headers are stripped, and CRLF-injecting headers are dropped.
 - **Headers.** `Headers` looks up names without regard to case, preserves original casing, and iterates without heap allocations.
@@ -248,37 +249,36 @@ Not started:
 ```text
 src/
 ├── config/                  # Config struct (name, debug)
-├── configuration/           # ApplicationBuilder, Middleware, and Routing config (crate-private)
 ├── console/                 # Console Kernel stub
-├── constants.rs             # Compile-time parser/buffer/routing limits
+├── constants.rs             # Compile-time parser/buffer/routing/timeout limits
 ├── container/               # Lock-free IoC service container (ArcSwap)
 ├── contracts/
 │   ├── console/             # Console kernel contract
-│   ├── container/           # Container contract placeholder
+│   ├── container.rs         # Container contract placeholder
 │   ├── http/                # HTTP kernel contract
 │   ├── pipeline/            # Pipeable contract
 │   └── support/             # Responsable contract
 ├── database/                # DatabaseManager, SQLite/MySQL connections, QueryBuilder, Eloquent Model
 ├── events/                  # EventServiceProvider
-├── foundation/              # Application bootstrap and TCP HTTP/1.1 listener
+├── foundation/              # Application bootstrap, Scheduler, and crate-private configuration/ (ApplicationBuilder, Middleware, Routing)
 ├── http/
-│   ├── controllers.rs       # Resource Controller trait
-│   ├── date.rs              # Lock-free IMF-fixdate clock
+│   ├── controller.rs        # Resource Controller trait
 │   ├── headers.rs           # Case-insensitive Headers
 │   ├── kernel.rs            # HTTP Kernel
 │   ├── method.rs            # HTTP Method enum
-│   ├── middleware/          # Middleware trait, BoxFuture, HandlerFn, and Next
-│   ├── parser/              # Custom SIMD/SWAR HTTP/1.x parser (Conn, Head, Dechunker)
+│   ├── middleware.rs        # Middleware trait, BoxFuture, HandlerFn, and Next
+│   ├── parser/              # Pure HTTP/1.x SIMD/SWAR wire parser & framer (syntax, h1::{Conn, Head, Dechunker})
 │   ├── request.rs           # Request struct, capture, and typed input helpers
 │   ├── response.rs          # Response builder and RFC serializer
+│   ├── server/              # Native HTTP/1.x TCP Server, policy validation, buffered/vectored I/O, idle timeout, cached Date clock
 │   ├── status.rs            # Status enum
 │   └── version.rs           # HTTP Version enum
 ├── pipeline/                # Generic onion Pipeline
-├── routing/                 # Segment-tree Router, PendingRouteRegistrar, PendingResourceRegistration
+├── routing/                 # Segment-tree Router, trie/params/path helpers, PendingRouteRegistrar, PendingResourceRegistration
 └── support/                 # ServiceProvider and LogServiceProvider
 ```
 
-`configuration` is private. Call `Application::configure` and let the closure arguments infer `Middleware`, `Routing`, and `Router`.
+`foundation::configuration` is crate-private. Call `Application::configure` and let the closure arguments infer `Middleware`, `Routing`, and `Router`.
 
 ---
 
