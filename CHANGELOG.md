@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.18.3...ruvel-v0.19.0) (2026-12-01)
+
+
+### Features
+
+* **routing:** return 204 No Content with Allow for OPTIONS * requests ([88b6469](https://github.com/Stephan-MC/ruvel/commit/88b6469a3b6e98ff59f6825f5799066a1a9e5cf4))
+
 ## [0.18.3](https://github.com/Stephan-MC/ruvel/compare/ruvel-v0.18.2...ruvel-v0.18.3) (2026-12-01)
 
 
