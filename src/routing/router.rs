@@ -1,4 +1,5 @@
 use crate::contracts::support::Responsable;
+use crate::http::server::validate::SUPPORTED_METHODS_ALLOW;
 use crate::http::{BoxFuture, Controller, Method, Middleware, Request, Response, Status};
 use crate::routing::pipeline::Pipeline;
 use arc_swap::ArcSwap;
@@ -10,7 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use super::into_middleware::{IntoMiddleware, MiddlewareItem, MiddlewareOp};
 use super::params::ParamBuf;
-use super::path::{ASTERISK_PATH_KEY, normalize_dispatch_path, parse_param_name};
+use super::path::{normalize_dispatch_path, parse_param_name};
 use super::pending_resource_registrar::PendingResourceRegistration;
 use super::pending_route_registrar::PendingRouteRegistrar;
 pub use super::route::HandlerFn;
@@ -25,6 +26,7 @@ type MiddlewareAliasMap = HashMap<String, Arc<dyn Middleware>>;
 /// Partitioned static + trie routing table for either domain-agnostic routes or a single domain.
 #[derive(Clone, Default)]
 struct RouteTable {
+    options_asterisk: Option<Arc<Route>>,
     static_routes: FxHashMap<Box<str>, MethodSlots>,
     routes: Segment,
 }
@@ -40,14 +42,8 @@ impl RouteTable {
                 methods.iter().all(|&m| m == Method::Options),
                 "Asterisk-form route `*` is only supported for the OPTIONS method"
             );
-            let slots = self
-                .static_routes
-                .entry(Box::from(ASTERISK_PATH_KEY))
-                .or_default();
-            for &method in methods {
-                slots.insert(method, Arc::clone(&route));
-                self.routes
-                    .insert_arc(method, &[ASTERISK_PATH_KEY], Arc::clone(&route));
+            if !methods.is_empty() {
+                self.options_asterisk = Some(route);
             }
             return;
         }
@@ -137,9 +133,11 @@ pub struct Router {
     middleware_groups: RwLock<MiddlewareGroupMap>,
     aliases: RwLock<MiddlewareAliasMap>,
 
-    // Cached 404 Fallback chain with pre-composed global middleware
+    // Cached 404 Fallback and default `OPTIONS *` (204) chains with pre-composed global middleware
     fallback_handler: HandlerFn,
     fallback_chain: ArcSwap<HandlerFn>,
+    options_asterisk_handler: HandlerFn,
+    options_asterisk_chain: ArcSwap<HandlerFn>,
     has_global_middlewares: AtomicBool,
 }
 
@@ -149,6 +147,7 @@ impl Clone for Router {
         let groups = self.middleware_groups.read().unwrap().clone();
         let aliases = self.aliases.read().unwrap().clone();
         let fallback_chain = (**self.fallback_chain.load()).clone();
+        let options_asterisk_chain = (**self.options_asterisk_chain.load()).clone();
         let has_global = self.has_global_middlewares.load(Ordering::Acquire);
 
         Self {
@@ -159,6 +158,8 @@ impl Clone for Router {
             aliases: RwLock::new(aliases),
             fallback_handler: Arc::clone(&self.fallback_handler),
             fallback_chain: ArcSwap::from_pointee(fallback_chain),
+            options_asterisk_handler: Arc::clone(&self.options_asterisk_handler),
+            options_asterisk_chain: ArcSwap::from_pointee(options_asterisk_chain),
             has_global_middlewares: AtomicBool::new(has_global),
         }
     }
@@ -172,7 +173,7 @@ impl Default for Router {
 
 impl Router {
     pub fn new() -> Self {
-        // Allocate the 404 handler ONCE at application boot
+        // Allocate the default 404 and `OPTIONS *` handlers ONCE at application boot
         let fallback_handler: HandlerFn = Arc::new(|_req| {
             Box::pin(async {
                 Response::with_body(
@@ -184,6 +185,11 @@ impl Router {
         });
         let fallback_chain = ArcSwap::from_pointee(Arc::clone(&fallback_handler));
 
+        let options_asterisk_handler: HandlerFn = Arc::new(|_req| {
+            Box::pin(async { Response::no_content().header("Allow", SUPPORTED_METHODS_ALLOW) })
+        });
+        let options_asterisk_chain = ArcSwap::from_pointee(Arc::clone(&options_asterisk_handler));
+
         Self {
             default_routes: RouteTable::default(),
             domain_routes: FxHashMap::default(),
@@ -192,27 +198,34 @@ impl Router {
             aliases: RwLock::new(HashMap::new()),
             fallback_handler,
             fallback_chain,
+            options_asterisk_handler,
+            options_asterisk_chain,
             has_global_middlewares: AtomicBool::new(false),
         }
     }
 
-    fn rebuild_fallback_chain(&self, global: &[Arc<dyn Middleware>]) {
+    fn rebuild_default_chains(&self, global: &[Arc<dyn Middleware>]) {
         if global.is_empty() {
             self.fallback_chain
                 .store(Arc::new(Arc::clone(&self.fallback_handler)));
+            self.options_asterisk_chain
+                .store(Arc::new(Arc::clone(&self.options_asterisk_handler)));
             self.has_global_middlewares.store(false, Ordering::Release);
         } else {
-            let fallback_chain = Pipeline::new()
-                .append(global.iter().cloned())
-                .compose(Arc::clone(&self.fallback_handler));
-            self.fallback_chain.store(Arc::new(fallback_chain));
+            let chain = Pipeline::new().append(global.iter().cloned());
+            self.fallback_chain.store(Arc::new(
+                chain.clone().compose(Arc::clone(&self.fallback_handler)),
+            ));
+            self.options_asterisk_chain.store(Arc::new(
+                chain.compose(Arc::clone(&self.options_asterisk_handler)),
+            ));
             self.has_global_middlewares.store(true, Ordering::Release);
         }
     }
 
     /// Set global middlewares on the router.
     pub fn set_middlewares(&self, global: Vec<Arc<dyn Middleware>>) {
-        self.rebuild_fallback_chain(&global);
+        self.rebuild_default_chains(&global);
         self.middlewares.store(Arc::new(global));
     }
 
@@ -493,12 +506,31 @@ impl Router {
     }
 
     #[inline]
-    fn dispatch_404(&self, req: Request) -> BoxFuture<'static, Response> {
+    fn dispatch_cached(
+        &self,
+        req: Request,
+        base: &HandlerFn,
+        cached_chain: &ArcSwap<HandlerFn>,
+    ) -> BoxFuture<'static, Response> {
         if !self.has_global_middlewares.load(Ordering::Acquire) {
-            return (self.fallback_handler)(req);
+            return (base)(req);
         }
-        let guard = self.fallback_chain.load();
+        let guard = cached_chain.load();
         (***guard)(req)
+    }
+
+    #[inline]
+    fn dispatch_404(&self, req: Request) -> BoxFuture<'static, Response> {
+        self.dispatch_cached(req, &self.fallback_handler, &self.fallback_chain)
+    }
+
+    #[inline]
+    fn dispatch_options_asterisk(&self, req: Request) -> BoxFuture<'static, Response> {
+        self.dispatch_cached(
+            req,
+            &self.options_asterisk_handler,
+            &self.options_asterisk_chain,
+        )
     }
 
     #[inline]
@@ -558,9 +590,28 @@ impl Router {
         chain(req)
     }
 
+    fn domain_table_for(&self, req: &Request) -> Option<&RouteTable> {
+        let raw_host = req.header("Host")?;
+        let mut host_buf = [0u8; 253];
+        let host_domain = normalize_host_domain(raw_host, &mut host_buf)?;
+        self.domain_routes.get(host_domain)
+    }
+
     pub fn dispatch(&self, mut req: Request) -> BoxFuture<'static, Response> {
-        if req.path == "*" && req.method != Method::Options {
-            return self.dispatch_400(req);
+        if req.path == "*" {
+            if req.method != Method::Options {
+                return self.dispatch_400(req);
+            }
+            if !self.domain_routes.is_empty()
+                && let Some(domain_table) = self.domain_table_for(&req)
+                && let Some(ref route) = domain_table.options_asterisk
+            {
+                return (Arc::clone(&route.chain))(req);
+            }
+            if let Some(ref route) = self.default_routes.options_asterisk {
+                return (Arc::clone(&route.chain))(req);
+            }
+            return self.dispatch_options_asterisk(req);
         }
 
         let Some(normalized) = normalize_dispatch_path(&req.path) else {
@@ -572,21 +623,16 @@ impl Router {
 
         // 1. Check domain-scoped route table matching the request Host header (if any).
         if !self.domain_routes.is_empty()
-            && let Some(raw_host) = req.header("Host")
+            && let Some(domain_table) = self.domain_table_for(&req)
+            && let Some(route) =
+                domain_table.lookup(&req.method, normalized, &mut params, &mut allowed_mask)
         {
-            let mut host_buf = [0u8; 253];
-            if let Some(host_domain) = normalize_host_domain(raw_host, &mut host_buf)
-                && let Some(domain_table) = self.domain_routes.get(host_domain)
-                && let Some(route) =
-                    domain_table.lookup(&req.method, normalized, &mut params, &mut allowed_mask)
-            {
-                let chain = Arc::clone(&route.chain);
-                for &(key, value) in params.as_slice() {
-                    req.params
-                        .insert(Cow::Borrowed(key), Cow::Owned(value.to_owned()));
-                }
-                return chain(req);
+            let chain = Arc::clone(&route.chain);
+            for &(key, value) in params.as_slice() {
+                req.params
+                    .insert(Cow::Borrowed(key), Cow::Owned(value.to_owned()));
             }
+            return chain(req);
         }
 
         // 2. Check domain-agnostic default route table.
@@ -609,10 +655,7 @@ impl Router {
 
         // 4. CONNECT is intentionally unsupported across all non-`*` paths: return 405 consistently.
         if req.method == Method::Connect {
-            return self.dispatch_405(
-                req,
-                "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE".to_string(),
-            );
+            return self.dispatch_405(req, SUPPORTED_METHODS_ALLOW.to_string());
         }
 
         // 5. 404 fallback
